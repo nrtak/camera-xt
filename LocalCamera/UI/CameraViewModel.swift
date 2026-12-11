@@ -87,16 +87,16 @@ final class PhotoRescueModel: ObservableObject {
         let work = NightWorkCancellation(); processingWork = work
         defer { processingWork = nil }
         busy = true
-        result = nil
-        source = nil
-        saved = false
         message = "Loading photo…"
         do {
             guard let data = try await item.loadTransferable(type: Data.self) else { throw CameraFailure.noPhoto }
             if work.cancelled { throw CancellationError() }
-            source = data
             message = "Adjusting on this iPhone…"
-            result = try await PhotoRescueProcessor.process(data, strength: strength, look: look, cancellation: work)
+            let prepared = try await PhotoRescueProcessor.process(data, strength: strength, look: look, cancellation: work)
+            guard !work.cancelled else { throw CancellationError() }
+            source = data
+            result = prepared
+            saved = false
             message = nil
         } catch is CancellationError { message = "Processing paused. Choose the photo again when ready." }
         catch { message = "Could not prepare this photo. \(error.localizedDescription)" }
@@ -265,17 +265,19 @@ final class CameraViewModel: ObservableObject {
         panoramaDirection = PanoramaDirection(rawValue: saved.panoramaDirection ?? "") ?? .right
         longExposureStyle = LongExposureStyle(rawValue: saved.longExposureStyle ?? "") ?? .sky
         longExposureSeconds = LongExposureLimits.duration(saved.longExposureSeconds ?? 30)
-        captureStyle = saved.style == "Panorama" ? "Auto" : saved.style
-        if panoramaSelected { captureStyle = "Auto" }
-        if camera.dualEnabled && captureStyle == "Long Exposure" { captureStyle = "Auto" }
-        timerSeconds = saved.timer; burstEnabled = saved.burst && !camera.dualEnabled
+        let styles = camera.dualEnabled ? ["Night"] : ["Night", "Action", "Long Exposure"]
+        captureStyle = mode == .photo && !panoramaSelected && styles.contains(saved.style) ? saved.style : "Auto"
+        timerSeconds = mode == .photo && [3, 10].contains(saved.timer) ? saved.timer : 0
+        burstEnabled = mode == .photo && !panoramaSelected && !camera.dualEnabled &&
+            (captureStyle == "Action" || (captureStyle == "Auto" && saved.burst))
+        dualBrightness = saved.dualBrightness.count == 2 ? saved.dualBrightness : [0, 0]
         if camera.dualEnabled {
-            dualBrightness = saved.dualBrightness.count == 2 ? saved.dualBrightness : [0, 0]
-            for index in 0..<2 { engine.setExposureBias(dualBrightness[index], dualIndex: index) }
+            controlsNeedApply = true
+            controlsRequireFullApply = true
         } else {
             applyControls(preserveStyle: true)
-            engine.setDepthEnabled(saved.depth)
-            if saved.eye { engine.setEyeFocus(true) }
+            engine.setDepthEnabled(saved.depth && !panoramaSelected && mode == .photo)
+            if saved.eye && !panoramaSelected && mode == .photo { engine.setEyeFocus(true) }
             else { engine.setAnalysis(saved.analysis) }
         }
         for (index, zoom) in saved.zooms.enumerated() {
@@ -319,7 +321,13 @@ final class CameraViewModel: ObservableObject {
     }
     let guides = ViewfinderGuideState()
     @Published var exposurePointOnly = false
-    @Published var dualBrightness: [Float] = [0, 0]
+    @Published private(set) var dualBrightness: [Float] = [0, 0] {
+        didSet {
+            for index in dualBrightness.indices where !oldValue.indices.contains(index) || oldValue[index] != dualBrightness[index] {
+                engine.setExposureBias(dualBrightness[index], dualIndex: index)
+            }
+        }
+    }
     private let store: CaptureStore
     private var recoveryReadFailed = false
     @Published private(set) var recoveryActionRunning = false
@@ -417,7 +425,17 @@ final class CameraViewModel: ObservableObject {
     @Published var selectedBurstIndex = 0
     @Published private(set) var recommendedBurstIndex = 0
     var hasPendingCapture: Bool { recoveryActionRunning || panoramaRecovery != nil || restoring || recoveryReadFailed || pendingPhoto != nil || pendingVideo != nil || !burstPhotos.isEmpty }
-    var canShutter: Bool { panoramaRunning ? (active && !panoramaTakingPhoto && !finishPanoramaRequested) : camera.recording ? !busy : (camera.running && !busy && !configuring && preparingMode == nil && !hasPendingCapture && !resetOnReturn) }
+    var canUseFlash: Bool {
+        mode == .photo && !panoramaSelected && !camera.dualEnabled && camera.flashAvailable &&
+            !burstEnabled && captureStyle == "Auto"
+    }
+
+    var canShutter: Bool {
+        if countdown > 0 { return true }
+        if panoramaRunning { return active && !panoramaTakingPhoto && !finishPanoramaRequested }
+        if camera.recording { return !busy }
+        return active && camera.running && !camera.previewUnavailable && !busy && !configuring && preparingMode == nil && !hasPendingCapture
+    }
 
     var videoButtonTitle: String {
         if busy { return captureActivity == .saving ? "Saving…" : camera.recording || captureActivity == .processing ? "Finishing…" : "Starting…" }
@@ -427,7 +445,7 @@ final class CameraViewModel: ObservableObject {
 
     var shutterStatus: String {
         if camera.recording { return "Recording" }
-        if countdown > 0 { return "Timer: \(countdown) seconds" }
+        if countdown > 0 { return "Timer: \(countdown) \(countdown == 1 ? "second" : "seconds")" }
         if busy { return captureActivity.rawValue }
         if hasPendingCapture { return "Finish saving or reviewing this capture" }
         if configuring { return "Preparing camera" }
@@ -494,7 +512,16 @@ final class CameraViewModel: ObservableObject {
         videoWidth = quality.width; videoFPS = quality.fps
         applyVideoSettings()
     }
+    private func cancelCountdown() {
+        guard countdown > 0 else { return }
+        timerTask?.cancel()
+        timerTask = nil
+        countdown = 0
+        busy = false
+    }
+
     func shutter() {
+        if countdown > 0 { cancelCountdown(); return }
         if panoramaRunning {
             guard active else { return }
             if panoramaMethod == .sweep { finishPanoramaRequested = true }
@@ -545,6 +572,7 @@ final class CameraViewModel: ObservableObject {
                 guard let self else { return }
                 while self.countdown > 0 {
                     do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                    guard !Task.isCancelled, self.countdown > 0 else { return }
                     self.countdown -= 1
                 }
                 self.busy = false
@@ -563,7 +591,6 @@ final class CameraViewModel: ObservableObject {
     private var requestingPermission = false
     private var lastRearLensID: String?
     private var restoredLens = false
-    private var resetOnReturn = false
     private var pendingTool: QuickCaptureTool?
     private var expectingCaptureProgress = false
     private var modeAfterDual: CaptureMode?
@@ -577,12 +604,13 @@ final class CameraViewModel: ObservableObject {
     }
     func setDualEnabled(_ enabled: Bool) {
         guard !busy, !configuring, !hasPendingCapture, mode == .photo, enabled != camera.dualEnabled else { return }
-        if enabled && captureStyle == "Long Exposure" {
+        if enabled && (captureStyle == "Long Exposure" || captureStyle == "Action") {
+            let previousStyle = captureStyle
             resetTemporarySettings()
-            message = "Long exposure is available in Single only. Switched to standard Dual Photo."
+            message = "\(previousStyle) is available in Single only. Switched to Dual Photo."
         }
         configuring = true
-        if enabled { burstEnabled = false }
+        if enabled && burstEnabled { burstEnabled = false; clearModeAdvice() }
         engine.setDualEnabled(enabled, mode: enabled && captureStyle == "Night" ? .detail : nil)
     }
     func setDualMode(_ mode: DualShotMode) {
@@ -591,7 +619,7 @@ final class CameraViewModel: ObservableObject {
         engine.setDualEnabled(true, mode: mode)
     }
     func focus(at point: CGPoint, locked: Bool) {
-        guard camera.running, canConfigure else { return }
+        guard !camera.dualEnabled, camera.running, canConfigure else { return }
         // Do not change focus until pending edits have actually reached the camera.
         if controlsNeedApply {
             flushPendingControls { [weak self] applied in
@@ -634,7 +662,14 @@ final class CameraViewModel: ObservableObject {
     }
 
     func applyControls(preserveStyle: Bool = false, completion: ((Bool) -> Void)? = nil) {
-        guard !busy, !configuring, !hasPendingCapture, !camera.dualEnabled else { completion?(false); return }
+        guard !busy, !configuring, !hasPendingCapture else { completion?(false); return }
+        guard !camera.dualEnabled else {
+            // Reset or restored Single settings must reach the device when leaving Dual.
+            controlsNeedApply = true
+            controlsRequireFullApply = true
+            completion?(false)
+            return
+        }
         if !preserveStyle && captureStyle != "Long Exposure" { captureStyle = "Auto" }
         let revision = controlsRevision
         guard controlUpdateWaiters.begin(revision: revision, completion: completion) else { return }
@@ -667,17 +702,20 @@ final class CameraViewModel: ObservableObject {
     }
     func resetFocusAndMetering() {
         guard canConfigure else { return }
-        // Retain manual shutter/ISO, white balance, flash, framing and the selected style.
-        var adjusted = controls
-        adjusted.automaticFocus = true
-        adjusted.lensPosition = CameraControls().lensPosition
-        adjusted.facePriority = false
-        controls = adjusted
         exposurePointOnly = false
-        exposureBias = 0
-        if camera.eyeFocusEnabled { engine.setEyeFocus(false) }
-        if camera.dualEnabled { dualBrightness = [0, 0] }
-        else { applyControls(preserveStyle: true) }
+        if camera.dualEnabled {
+            dualBrightness = [0, 0]
+        } else {
+            // Keep Single focus settings untouched when resetting a Dual pair.
+            var adjusted = controls
+            adjusted.automaticFocus = true
+            adjusted.lensPosition = CameraControls().lensPosition
+            adjusted.facePriority = false
+            controls = adjusted
+            exposureBias = 0
+            if camera.eyeFocusEnabled { engine.setEyeFocus(false) }
+            applyControls(preserveStyle: true)
+        }
         let center = CGPoint(x: 0.5, y: 0.5)
         let targets: [Int?] = camera.dualEnabled ? [0, 1] : [nil]
         for index in targets {
@@ -825,6 +863,7 @@ final class CameraViewModel: ObservableObject {
         self.saver = saver
         CameraLaunchPreferences.prepareOnce()
         haptics = UserDefaults.standard.bool(forKey: "camera.haptics")
+        lastRearLensID = UserDefaults.standard.string(forKey: "camera.preferredRearLens")
         if let data = UserDefaults.standard.data(forKey: CameraLaunchPreferences.setupKey) {
             launchSetup = try? JSONDecoder().decode(SavedCameraSetup.self, from: data)
         }
@@ -857,6 +896,7 @@ final class CameraViewModel: ObservableObject {
                 updated.focusLabel = meter.focusLabel
                 updated.currentISO = meter.currentISO
                 updated.currentShutter = meter.currentShutter
+                updated.flashAvailable = meter.flashAvailable
                 updated.focusLocked = meter.focusLocked
                 updated.focusStates = meter.focusStates
                 updated.cooling = meter.cooling
@@ -867,6 +907,7 @@ final class CameraViewModel: ObservableObject {
                 updated.previewSmoothingAvailable = meter.previewSmoothingAvailable
                 if self.camera.exposureLabel != updated.exposureLabel || self.camera.focusLabel != updated.focusLabel ||
                     self.camera.currentISO != updated.currentISO || self.camera.currentShutter != updated.currentShutter ||
+                    self.camera.flashAvailable != updated.flashAvailable ||
                     self.camera.focusLocked != updated.focusLocked || self.camera.focusStates != updated.focusStates ||
                     self.camera.cooling != updated.cooling || self.camera.stabilized != updated.stabilized ||
                     self.camera.stabilizationLabel != updated.stabilizationLabel || self.camera.stabilizationAvailable != updated.stabilizationAvailable ||
@@ -880,10 +921,8 @@ final class CameraViewModel: ObservableObject {
                 else { self.adviceCandidate = advice; self.adviceSamples = 1 }
                 if self.adviceSamples >= 3 && self.sceneAdvice != advice { self.sceneAdvice = advice }
                 self.restoreSetupIfReady()
-                if self.active && self.controlsNeedApply && self.canConfigure { self.applyControls(preserveStyle: true) }
-                if self.resetOnReturn, self.active, self.canConfigure {
-                    self.resetOnReturn = false
-                    self.resetTemporarySettings()
+                if self.active && !self.camera.dualEnabled && self.controlsNeedApply && self.canConfigure {
+                    self.applyControls(preserveStyle: true)
                 }
             }
         }
@@ -901,12 +940,21 @@ final class CameraViewModel: ObservableObject {
         engine.onChange = { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 if let self {
+                    if !snapshot.running || snapshot.previewUnavailable ||
+                        snapshot.selectedID != self.camera.selectedID || snapshot.dualEnabled != self.camera.dualEnabled {
+                        self.cancelCountdown()
+                    }
+                    if snapshot.running, !snapshot.previewUnavailable, let warning = snapshot.message,
+                       !self.hasPendingCapture && !self.busy {
+                        self.message = warning
+                    }
                     if snapshot.running && self.readyMilliseconds == nil {
                         self.readyMilliseconds = Int(Date().timeIntervalSince(self.launchTime) * 1000)
                     }
                     if snapshot.recording && self.recordingStarted == nil { self.recordingStarted = Date() }
                     if !snapshot.recording { self.recordingStarted = nil }
                 }
+                let leavingDual = self?.camera.dualEnabled == true && !snapshot.dualEnabled
                 self?.camera = snapshot
                 if snapshot.videoMode, let quality = snapshot.videoQuality {
                     self?.videoWidth = quality.width
@@ -916,6 +964,9 @@ final class CameraViewModel: ObservableObject {
                 if self?.preparingMode == nil { self?.configuring = false }
                 self?.mode = snapshot.videoMode ? .video : .photo
                 if let self {
+                    if leavingDual && self.controlsNeedApply && !snapshot.videoMode && self.canConfigure && self.modeAfterDual == nil {
+                        self.applyControls(preserveStyle: true)
+                    }
                     if let failure = snapshot.message, self.modeAfterDual != nil {
                         self.modeAfterDual = nil
                         self.message = failure
@@ -927,7 +978,7 @@ final class CameraViewModel: ObservableObject {
                     }
                     if !self.restoredLens && !snapshot.lenses.isEmpty {
                         self.restoredLens = true
-                        if let id = UserDefaults.standard.string(forKey: "camera.preferredRearLens"),
+                        if let id = self.lastRearLensID,
                            snapshot.lenses.contains(where: { $0.id == id && !$0.isFront }), id != snapshot.selectedID {
                             self.configuring = true
                             self.engine.select(id)
@@ -951,7 +1002,7 @@ final class CameraViewModel: ObservableObject {
     }
 
     var selectedLens: CameraLens? { camera.lenses.first { $0.id == camera.selectedID } }
-    var canCapture: Bool { camera.running && !busy && !configuring && !hasPendingCapture && mode == .photo }
+    var canCapture: Bool { camera.running && !camera.previewUnavailable && !busy && !configuring && !hasPendingCapture && mode == .photo }
     var canSwitch: Bool { camera.running && !busy && !configuring && !hasPendingCapture && !camera.dualEnabled && !camera.videoMode }
 
     func setEyeFocus(_ enabled: Bool) {
@@ -989,18 +1040,12 @@ final class CameraViewModel: ObservableObject {
                 }
             }
         }
-        if value && resetOnReturn && canConfigure {
-            resetOnReturn = false
-            resetTemporarySettings()
-        }
-        if !value && countdown > 0 {
-            timerTask?.cancel(); timerTask = nil; countdown = 0; busy = false
-        }
+        if !value { cancelCountdown() }
         permission = AVCaptureDevice.authorizationStatus(for: .video)
         let processingFrames = captureActivity == .processing && (nightWork != nil || (burstEnabled && busy))
         if active && permission == .authorized && !editingPhoto && !reviewingBurst && !processingFrames {
             engine.start()
-            if controlsNeedApply && canConfigure { applyControls(preserveStyle: true) }
+            if !camera.dualEnabled && controlsNeedApply && canConfigure { applyControls(preserveStyle: true) }
         } else { engine.stop() }
     }
 
@@ -1501,7 +1546,6 @@ final class CameraViewModel: ObservableObject {
         var photo = burstPhotos[selectedBurstIndex]
         if all {
             photo.companions = burstPhotos.enumerated().filter { $0.offset != selectedBurstIndex }.map(\.element)
-            photo.warning = "Saved \(burstPhotos.count) burst photos"
         }
         pendingPhoto = photo
         burstPhotos = []
@@ -1632,6 +1676,8 @@ final class CameraViewModel: ObservableObject {
                 await updateRecentThumbnail()
                 message = savedMessage
             } catch {
+                recent = nil
+                await updateRecentThumbnail()
                 message = "Saved to Photos, but local history could not be updated."
             }
             if panoramaRecovery != nil && localSaveCompleted {
@@ -1649,7 +1695,10 @@ final class CameraViewModel: ObservableObject {
     }
 
     private func restoreCaptures() async {
-        defer { restoring = false }
+        defer {
+            restoring = false
+            restoreSetupIfReady()
+        }
         recent = try? await store.load("recent.plist", includingPhotos: false)
         await updateRecentThumbnail()
         do {
@@ -1666,16 +1715,21 @@ final class CameraViewModel: ObservableObject {
             if panoramaRecovery == nil { try await PanoramaFileStore.clear() }
             if let metadata = try await store.load("pending.plist", includingPhotos: false) {
                 var record = metadata
-                if !metadata.saved { record = try await store.load("pending.plist") ?? metadata }
+                if !metadata.saved {
+                    guard let pending = try await store.load("pending.plist") else { throw CocoaError(.fileReadCorruptFile) }
+                    record = pending
+                }
                 if record.saved {
                     try await store.discard()
                     if panoramaRecovery != nil { try await PanoramaFileStore.clear(); panoramaRecovery = nil }
                 }
                 else {
+                    let video: URL?
+                    if record.isVideo { video = try await store.videoURL() } else { video = nil }
                     saveNeedsConfirmation = record.saveAttempted == true || record.captureID == nil
                     pendingPhoto = record.captured
                     pendingPhotoIsStaged = pendingPhoto != nil
-                    if record.isVideo { pendingVideo = try await store.videoURL() }
+                    pendingVideo = video
                     recoveryProtected = true
                     message = saveNeedsConfirmation ? "This capture may already be in Photos. Check before saving another copy." : "Recovered an unfinished capture. Retry to save it."
                 }
@@ -1688,7 +1742,11 @@ final class CameraViewModel: ObservableObject {
                 recoveryProtected = true
                 message = "Recovered panorama shots. Retry to finish or discard this session. Check Photos first to avoid duplicates."
             }
-        } catch { recoveryReadFailed = true; message = "Capture recovery could not be read. Keep this app installed and free storage before trying again." }
+        } catch {
+            saveNeedsConfirmation = false
+            recoveryReadFailed = true
+            message = "Capture recovery could not be read. Keep this app installed and free storage before trying again."
+        }
     }
 
     private func updateRecentThumbnail() async {
@@ -1715,9 +1773,8 @@ final class CameraViewModel: ObservableObject {
     }
 
     func setDualBrightness(_ value: Float, index: Int) {
-        guard canConfigure, dualBrightness.indices.contains(index) else { return }
-        dualBrightness[index] = value
-        engine.setExposureBias(value, dualIndex: index)
+        guard camera.dualEnabled, canConfigure, dualBrightness.indices.contains(index), value.isFinite else { return }
+        dualBrightness[index] = min(2, max(-2, value))
     }
 
     func discard() {

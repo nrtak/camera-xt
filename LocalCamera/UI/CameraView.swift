@@ -245,8 +245,8 @@ struct CameraView: View {
                         ZStack(alignment: .topLeading) {
                             ForEach(0..<2, id: \.self) { index in
                                 let inset = largeDualIndex != nil && largeDualIndex != index
-                                let width = inset ? insetFrame.width : enlargedDualIndex == nil && landscape ? (geometry.size.width - 4) / 2 : geometry.size.width
-                                let height = enlargedDualIndex == nil ? (landscape ? geometry.size.height : (geometry.size.height - 4) / 2) :
+                                let width = inset ? insetFrame.width : enlargedDualIndex == nil && landscape ? max(0, geometry.size.width - 4) / 2 : geometry.size.width
+                                let height = enlargedDualIndex == nil ? (landscape ? geometry.size.height : max(0, geometry.size.height - 4) / 2) :
                                     inset ? insetFrame.height : geometry.size.height
                                 dualViewfinder(zoomText(zoomState(index).value), index: index,
                                                topInset: !inset && (landscape || index == 0 || enlargedDualIndex != nil) ? dualTopInset - previewTopInset : 8,
@@ -286,7 +286,7 @@ struct CameraView: View {
             VStack(spacing: 12) {
                 ZStack(alignment: .trailing) {
                     Color.clear.allowsHitTesting(false)
-                    if !panelOpen && (model.permission != .authorized || model.camera.message != nil) {
+                    if !panelOpen && (model.permission != .authorized || (model.camera.message != nil && (!model.camera.running || model.camera.previewUnavailable))) {
                         cameraNotice.padding(.horizontal, 24).frame(maxWidth: .infinity)
                     }
                 }
@@ -309,11 +309,13 @@ struct CameraView: View {
         .overlay(alignment: .bottom) {
             if (showsCaptureInfo && !textSize.isAccessibilitySize) || model.reviewingBurst || showsRecent {
                 GeometryReader { geometry in
-                    let available = model.camera.dualEnabled
-                        ? CGRect(x: 0, y: 52, width: geometry.size.width, height: max(0, geometry.size.height - captureControlsHeight - 60))
-                        : imageFrame
-                    let panelBounds = CGRect(x: 0, y: 0, width: geometry.size.width, height: max(0, geometry.size.height - captureControlsHeight - 8))
-                    let panel = PreviewGeometry.panelRect(image: available, bounds: panelBounds, preferredHeight: toolPanelHeight, sidePanel: landscape && !textSize.isAccessibilitySize && showsCaptureInfo)
+                    // The footer is hidden while a panel is open. Use the safe area even in square mode.
+                    let bounds = CGRect(origin: .zero, size: geometry.size)
+                    let panel = PreviewGeometry.panelRect(image: bounds, bounds: bounds, preferredHeight: toolPanelHeight,
+                        sidePanel: landscape && !textSize.isAccessibilitySize && showsCaptureInfo)
+                    Color.black.opacity(adjustingLiveImage ? 0 : 0.25).contentShape(Rectangle()).onTapGesture {
+                        if !model.reviewingBurst { showsCaptureInfo = false; showsRecent = false }
+                    }.accessibilityHidden(true)
                     Group {
                         if showsRecent, let recent = model.recent {
                             RecentCaptureLoader(model: model, close: { showsRecent = false }).id(recent.date)
@@ -366,12 +368,14 @@ struct CameraView: View {
             }
         }
         .overlay(alignment: .bottom) {
-            captureControls(landscape: landscape)
-                .background {
-                    GeometryReader { geometry in
-                        Color.clear.preference(key: CaptureControlsHeightKey.self, value: geometry.size.height)
+            if !panelOpen {
+                captureControls(landscape: landscape)
+                    .background {
+                        GeometryReader { geometry in
+                            Color.clear.preference(key: CaptureControlsHeightKey.self, value: geometry.size.height)
+                        }
                     }
-                }
+            }
         }
     }
 
@@ -537,7 +541,7 @@ struct CameraView: View {
                         .buttonStyle(.plain).disabled(!model.canConfigure)
                     }
                 }
-                .accessibilityLabel("Camera \(index + 1), \(title) live viewfinder. Tap to focus this camera.")
+                .accessibilityLabel("\(dualLensName(index)), \(title) live viewfinder. Tap to adjust \(model.exposurePointOnly ? "brightness" : "focus").")
         }
     }
 
@@ -588,7 +592,7 @@ struct CameraView: View {
                     .padding(.horizontal, 6).padding(.vertical, 3).background(overlayColor, in: Capsule())
                     .padding(5).padding(.trailing, 38).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .allowsHitTesting(false).accessibilityHidden(true)
-                ViewThatFits(in: .vertical) {
+                ViewThatFits {
                     VStack(spacing: 0) {
                         HStack {
                             Spacer(minLength: 0)
@@ -609,7 +613,7 @@ struct CameraView: View {
                                 .accessibilityAddTraits(.isButton)
                                 .accessibilityAction { cycleCompanionSize() }
                         }
-                    }
+                    }.frame(minWidth: 88, minHeight: 88)
                     Menu {
                         Button("Swap cameras") { swapCompanion(index) }
                         Button("Expand preview") { expandCompanion(index) }
@@ -685,14 +689,14 @@ struct CameraView: View {
                     if focusIsLocked(index) { Button("Unlock focus", systemImage: "lock.open") { model.unlockFocus(index) } }
                     Button(layoutActionTitle(index), systemImage: "arrow.up.left.and.arrow.down.right") { changePairedLayout(index) }
                 } label: { lensChip(title, index: index) }
-                    .accessibilityLabel("Camera \(index + 1) controls, \(title)")
+                    .accessibilityLabel("\(dualLensName(index)) controls, \(title)")
                 Spacer(minLength: 0)
             }
         } else {
             HStack(spacing: 6) {
                 Button { openLensZoom(index) } label: { lensChip(title, index: index) }
-                    .buttonStyle(hintStyle("Camera \(index + 1) · fine zoom dial"))
-                    .accessibilityLabel("Camera \(index + 1) zoom, \(title)")
+                    .buttonStyle(hintStyle(dualLensName(index) + " · fine zoom dial"))
+                    .accessibilityLabel("\(dualLensName(index)) zoom, \(title)")
                 Spacer(minLength: 0)
                 if selectedDualIndex == index {
                     focusLockControl(index)
@@ -755,18 +759,25 @@ struct CameraView: View {
             Button { model.unlockFocus(index) } label: {
                 Image(systemName: "lock.fill").frame(width: 44, height: 44)
                     .foregroundStyle(selection).background(overlayColor, in: Circle())
-            }.accessibilityLabel(index.map { "Camera \($0 + 1) focus locked. Unlock focus" } ?? "Focus locked. Unlock focus")
+            }.accessibilityLabel(index.map { dualLensName($0) + " focus locked. Unlock focus" } ?? "Focus locked. Unlock focus")
                 .buttonStyle(hintStyle("Focus locked · tap to resume autofocus"))
                 .disabled(!model.canConfigure)
         }
     }
 
     private func brightnessControl(_ index: Int?) -> some View {
-        Button { if let index { selectedDualIndex = index }; openBrightness(index) } label: {
+        Button {
+            if let index { selectedDualIndex = index }
+            else if manualExposure {
+                openTool(.exposure)
+                return
+            }
+            openBrightness(index)
+        } label: {
             Image(systemName: "sun.max").frame(width: 44, height: 44)
                 .background(overlayColor, in: Circle())
-        }.accessibilityLabel(index.map { "Camera \($0 + 1) brightness" } ?? "Brightness")
-            .buttonStyle(hintStyle(index.map { "Camera \($0 + 1) · brightness" } ?? "Brightness · adjust exposure"))
+        }.accessibilityLabel(index.map { dualLensName($0) + " brightness" } ?? "Brightness")
+            .buttonStyle(hintStyle(index.map { dualLensName($0) + " · brightness" } ?? "Brightness · adjust exposure"))
             .disabled(!model.canConfigure)
     }
 
@@ -775,7 +786,7 @@ struct CameraView: View {
             Image(systemName: enlargedDualIndex == index ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                 .frame(width: 44, height: 44).background(overlayColor, in: Circle())
         }.accessibilityLabel(layoutActionTitle(index))
-            .buttonStyle(hintStyle("Camera \(index + 1) · switch between enlarged and equal previews"))
+            .buttonStyle(hintStyle(dualLensName(index) + " · switch between enlarged and equal previews"))
             .disabled(!model.canConfigure)
     }
 
@@ -794,7 +805,7 @@ struct CameraView: View {
     private func brightnessAdjustment(_ index: Int?) -> some View {
         VStack(spacing: 4) {
             HStack {
-                Text(index.map { "Camera \($0 + 1) · Brightness" } ?? "Brightness")
+                Text(index.map { dualLensName($0) + " · Brightness" } ?? "Brightness")
                     .font(.caption.weight(.semibold))
                 Spacer()
                 Button("Done", action: closeBrightness).frame(minWidth: 44, minHeight: 44)
@@ -812,9 +823,9 @@ struct CameraView: View {
                             brightnessTarget = nil
                         }
                     }
-                }).accessibilityLabel(index.map { "Camera \($0 + 1) brightness" } ?? "Brightness")
+                }).accessibilityLabel(index.map { dualLensName($0) + " brightness" } ?? "Brightness")
                 Text(String(format: "%+.1f", index.map { model.dualBrightness[$0] } ?? model.exposureBias))
-                    .font(.caption.monospacedDigit()).frame(width: 36)
+                    .font(.caption.monospacedDigit()).fixedSize(horizontal: true, vertical: false)
             }
         }.padding(.horizontal, 12).padding(.bottom, 8)
             .fixedSize(horizontal: false, vertical: true)
@@ -842,15 +853,23 @@ struct CameraView: View {
             ForEach([CameraArrangement.single, .dual], id: \.self) { choice in
                 let selected = model.cameraArrangement == choice
                 Button { model.chooseArrangement(choice) } label: {
-                    Text(choice.rawValue).font(.caption.weight(.semibold))
-                        .frame(minWidth: 44, minHeight: 44)
-                        .foregroundStyle(selected ? selection : .white)
-                        .background(selected ? selection.opacity(0.18) : .clear, in: Capsule())
+                    Group {
+                        if textSize.isAccessibilitySize || viewport.width < 360 {
+                            Image(systemName: choice.symbol).font(.system(size: 17, weight: .medium))
+                        } else {
+                            Text(choice.rawValue).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(selected ? Color.black : .white)
+                    .background(selected ? selection : .clear, in: Capsule())
+                    .contentShape(Rectangle())
                 }.accessibilityLabel(choice.rawValue + " rear camera")
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(choice))
             }
-        }.buttonStyle(.plain).background(overlayColor, in: Capsule())
+        }.buttonStyle(.plain).frame(maxWidth: 124).padding(3)
+            .background(.white.opacity(0.12), in: Capsule())
     }
 
     private var selfieControl: some View {
@@ -864,20 +883,18 @@ struct CameraView: View {
             .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(destination))
     }
 
-    private var headerLeadingControl: some View {
-        Group {
-            if model.mode == .photo && !model.panoramaSelected {
-                Button {
-                    model.controlBinding.flash.wrappedValue = model.controls.flash == .off ? .auto : model.controls.flash == .auto ? .on : .off
-                } label: {
-                    Image(systemName: model.controls.flash == .off ? "bolt.slash" : "bolt.fill")
-                        .foregroundStyle(model.controls.flash == .off ? .white : selection)
-                        .frame(width: 44, height: 44).background(overlayColor, in: Capsule())
-                }.accessibilityLabel("Flash")
-                    .accessibilityValue(model.controls.flash == .off ? "Off" : model.controls.flash == .auto ? "Auto" : "On")
-                    .buttonStyle(hintStyle("Flash · cycle between Off, Auto and On"))
-                    .disabled(!model.camera.flashAvailable || model.camera.dualEnabled)
-            }
+    private var flashLabel: String {
+        model.controls.flash == .off ? "Off" : model.controls.flash == .auto ? "Auto" : "On"
+    }
+
+    @ViewBuilder private var headerLeadingControl: some View {
+        if model.canUseFlash {
+            Button {
+                model.controlBinding.flash.wrappedValue = model.controls.flash == .off ? .auto : model.controls.flash == .auto ? .on : .off
+            } label: {
+                headerValueLabel("Flash", value: flashLabel, icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill")
+                    .foregroundStyle(model.controls.flash == .off ? .white : selection)
+            }.buttonStyle(hintStyle("Flash · cycle between Off, Auto and On"))
         }
     }
 
@@ -905,6 +922,10 @@ struct CameraView: View {
         return smoothPhotoPreview ? "Limited" : "Off"
     }
 
+    private var stabilizationValue: String {
+        model.mode == .video && smoothingLimited ? "\(smoothingState) · Limited" : smoothingState
+    }
+
     private var stabilizationTitle: String { model.mode == .video ? "Video stabilizer" : "Preview stabilizer" }
 
     private var smoothingExplanation: String {
@@ -927,7 +948,7 @@ struct CameraView: View {
                 if !(portraitDeck && model.mode == .photo && viewport.width < 380) {
                     Text("Stabilizer").fontWeight(.semibold)
                 }
-                Text(model.mode == .video && smoothingLimited ? "\(smoothingState) · Limited" : smoothingState)
+                Text(stabilizationValue)
                     .font(textSize.isAccessibilitySize ? .body : .caption2)
                     .foregroundStyle(.secondary)
             }
@@ -1004,7 +1025,9 @@ struct CameraView: View {
     }
 
     private var selectedToolbarItems: [ToolbarItemChoice] {
-        toolbarItems.split(separator: ",").compactMap { ToolbarItemChoice(rawValue: String($0)) }
+        var seen = Set<ToolbarItemChoice>()
+        return toolbarItems.split(separator: ",").compactMap { ToolbarItemChoice(rawValue: String($0)) }
+            .filter { seen.insert($0).inserted }
     }
 
     private func saveToolbar(_ items: [ToolbarItemChoice]) {
@@ -1023,7 +1046,7 @@ struct CameraView: View {
         case .stabilizer: smoothingControl
         case .exposure:
             Button { openTool(.exposure) } label: {
-                headerValueLabel("Exposure", value: String(format: "%+.1f", model.camera.dualEnabled ? model.dualBrightness[selectedDualIndex] : model.exposureBias), icon: "sun.max")
+                headerValueLabel("Exposure", value: exposureValue, icon: "sun.max")
             }
         case .grid:
             Button { showsGrid.toggle() } label: {
@@ -1039,7 +1062,7 @@ struct CameraView: View {
                     HStack(spacing: 4) {
                         ForEach(selectedToolbarItems, id: \.self) { toolbarControl($0) }
                     }.fixedSize(horizontal: true, vertical: false)
-                }.scrollIndicators(.hidden)
+                }.scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                 settingsControl
             }
         }.disabled(!model.canConfigure).padding(.horizontal, 12)
@@ -1166,8 +1189,9 @@ struct CameraView: View {
                     .background(overlayColor, in: RoundedRectangle(cornerRadius: 8))
             }
             if model.countdown > 0 {
-                Text("\(model.countdown)").font(.system(size: 64, weight: .bold))
-                    .accessibilityLabel("Shutter in \(model.countdown) seconds")
+                Text(model.countdown.formatted()).font(.system(size: 56, weight: .bold, design: .rounded))
+                    .monospacedDigit().padding(10).background(overlayColor, in: Circle())
+                    .accessibilityLabel(model.shutterStatus)
             }
             if model.lowStorage || model.camera.cooling || visibleStatusMessage != nil || model.canUseRecovery {
                 VStack(spacing: 6) {
@@ -1203,12 +1227,24 @@ struct CameraView: View {
         .padding(.horizontal, 14)
     }
 
+    private var visibleShortcuts: [CameraToolPage] {
+        var seen = Set<CameraToolPage>()
+        return [pin1, pin2, pin3].compactMap(CameraToolPage.init(rawValue:)).filter { page in
+            guard seen.insert(page).inserted else { return false }
+            switch page {
+            case .shoot: return model.mode == .photo && !model.panoramaSelected
+            case .timer, .focus: return model.mode == .photo
+            case .color, .manualFocus: return !model.camera.dualEnabled
+            case .exposure, .details, .preferences: return true
+            default: return false
+            }
+        }
+    }
+
     private var menuShortcuts: some View {
         VStack(spacing: 0) {
-            ForEach(Array([pin1, pin2, pin3].enumerated()), id: \.offset) { _, name in
-                if let page = CameraToolPage(rawValue: name) {
-                    settingsLink(page.rawValue, icon: page.icon) { toolPath.append(page) }
-                }
+            ForEach(visibleShortcuts, id: \.self) { page in
+                settingsLink(page == .focus ? focusPageTitle : page.rawValue, icon: page.icon) { toolPath.append(page) }
             }
         }
     }
@@ -1245,7 +1281,7 @@ struct CameraView: View {
         let index: Int? = model.camera.dualEnabled ? selectedDualIndex : nil
         let zoom = zoomState(index)
         return CameraZoomDial(value: zoom.value, minimum: zoom.minimum, maximum: zoom.maximum,
-            stops: [zoom.minimum] + ZoomShortcuts.make(model.camera.lenses).map(\.value) + [zoom.maximum],
+            stops: [zoom.minimum] + availableZoomChoices.map(\.value) + [zoom.maximum],
             title: index.map(dualLensName) ?? (model.selectedLens?.name ?? "Zoom"),
             background: overlayColor, selection: selection, enabled: model.canConfigure,
             changed: { value in
@@ -1267,6 +1303,22 @@ struct CameraView: View {
         }
     }
 
+    private var manualExposure: Bool {
+        !model.camera.dualEnabled && !model.controls.automaticExposure && model.camera.customExposureAvailable
+    }
+
+    private var exposureValue: String {
+        if manualExposure { return "Manual" }
+        let bias = model.camera.dualEnabled ? model.dualBrightness[selectedDualIndex] : model.exposureBias
+        return String(format: "%+.1f", bias)
+    }
+
+    private var exposureSummary: String {
+        if manualExposure { return "Manual" }
+        let prefix = model.camera.dualEnabled ? dualLensName(selectedDualIndex) + " · " : ""
+        return prefix + exposureValue + " EV"
+    }
+
     private var availableZoomChoices: [ZoomShortcut] {
         let lenses = model.camera.dualEnabled ? model.camera.lenses.filter { lens in
             model.camera.zooms.contains { $0.deviceID == lens.id }
@@ -1283,15 +1335,12 @@ struct CameraView: View {
 
     private var deckZoom: CameraZoom { zoomState(model.camera.dualEnabled ? selectedDualIndex : nil) }
 
-    private var selectedZoomChoiceID: String? {
-        availableZoomChoices.first {
-            (model.mode == .video || $0.lens.id == deckZoom.deviceID) && $0.matches(deckZoom.value)
+    @ViewBuilder private func zoomChoices(_ choices: [ZoomShortcut]) -> some View {
+        let zoom = deckZoom
+        let selectedID = choices.first {
+            (model.mode == .video || $0.lens.id == zoom.deviceID) && $0.matches(zoom.value)
         }?.id
-    }
-
-    @ViewBuilder private func zoomChoices() -> some View {
-        let selectedID = selectedZoomChoiceID
-        ForEach(availableZoomChoices) { choice in
+        ForEach(choices) { choice in
             let selected = choice.id == selectedID
             Button {
                 if selected { zoomDismissTask?.cancel(); showsZoom = true }
@@ -1323,14 +1372,15 @@ struct CameraView: View {
     }
 
     private func lensSelector() -> some View {
-        Group {
-            if (model.camera.dualEnabled || model.selectedLens?.isFront == false) && !availableZoomChoices.isEmpty {
+        let choices = availableZoomChoices
+        return Group {
+            if (model.camera.dualEnabled || model.selectedLens?.isFront == false) && !choices.isEmpty {
                 ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 8) { zoomChoices() }.fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 8) { zoomChoices(choices) }.fixedSize(horizontal: true, vertical: false)
                     if portraitDeck {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 2)], spacing: 2) { zoomChoices() }
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 2)], spacing: 2) { zoomChoices(choices) }
                     } else {
-                        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 4) { zoomChoices() } }
+                        ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 4) { zoomChoices(choices) } }
                     }
                 }
             } else {
@@ -1342,7 +1392,7 @@ struct CameraView: View {
                     .disabled(deckZoom.maximum <= deckZoom.minimum || !model.camera.running)
             }
         }.buttonStyle(.plain).disabled(!model.canConfigure)
-            .padding(.horizontal, 4).background(overlayColor, in: Capsule())
+            .padding(.horizontal, 4).background(overlayColor, in: RoundedRectangle(cornerRadius: 22))
     }
 
     private var cameraNotice: some View {
@@ -1384,10 +1434,10 @@ struct CameraView: View {
         Button { setControlsCollapsed(!controlsCollapsed) } label: {
             Group {
                 if controlsCollapsed { Label("Controls", systemImage: "slider.horizontal.3") }
-                else { Text("Hide") }
+                else { Image(systemName: "eye.slash").font(.system(size: 16)) }
             }
             .font(.caption.weight(.semibold))
-            .padding(.horizontal, 10).frame(minHeight: 44)
+            .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
             .background(controlsCollapsed ? overlayColor : .clear, in: Capsule())
             .contentShape(Rectangle())
         }.buttonStyle(.plain)
@@ -1403,20 +1453,30 @@ struct CameraView: View {
         }
     }
 
+    private static let modes = [(title: "Photo", icon: "camera"), (title: "Pano", icon: "pano"), (title: "Video", icon: "video")]
+    private var selectedModeIndex: Int { model.mode == .video ? 2 : (model.panoramaSelected ? 1 : 0) }
+
     private func captureModePicker(landscape: Bool) -> some View {
-        let modeLayout = landscape || textSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 4))
-        return HStack(spacing: 0) {
-            modeLayout {
-                ForEach(0..<3) { index in
-                    let selected = model.mode == .video ? index == 2 : index == (model.panoramaSelected ? 1 : 0)
-                    Button { showsCaptureInfo = false; showsRecent = false; model.chooseCaptureMode(index) } label: {
-                        Text(["Photo", "Pano", "Video"][index])
-                            .font(.caption.weight(.semibold)).lineLimit(textSize.isAccessibilitySize ? 2 : 1)
-                            .minimumScaleFactor(textSize.isAccessibilitySize ? 1 : 0.8)
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .foregroundStyle(selected ? selection : .white)
+        HStack(spacing: 4) {
+            HStack(spacing: 0) {
+                ForEach(Self.modes.indices, id: \.self) { index in
+                    let selected = index == selectedModeIndex
+                    let item = Self.modes[index]
+                    Button { model.chooseCaptureMode(index) } label: {
+                        HStack(spacing: 5) {
+                            if landscape || textSize.isAccessibilitySize || viewport.width >= 380 {
+                                Image(systemName: item.icon).font(.system(size: 15, weight: .medium))
+                            }
+                            if !landscape && !textSize.isAccessibilitySize {
+                                Text(item.title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .foregroundStyle(selected ? selection : .white)
+                        .background(selected ? selection.opacity(0.16) : .clear, in: Capsule())
+                        .contentShape(Rectangle())
                     }.buttonStyle(.plain)
-                        .accessibilityLabel(["Photo", "Panorama", "Video"][index])
+                        .accessibilityLabel(index == 1 ? "Panorama" : item.title)
                         .accessibilityAddTraits(selected ? .isSelected : [])
                         .disabled(!model.canConfigure)
                 }
@@ -1473,6 +1533,7 @@ struct CameraView: View {
                     Circle().strokeBorder(Color.black.opacity(0.65), lineWidth: 2).padding(5)
                     if model.panoramaRunning && model.panoramaMethod == .sweep { RoundedRectangle(cornerRadius: 4).fill(.black).frame(width: 28, height: 28) }
                     else if model.camera.recording { RoundedRectangle(cornerRadius: 4).fill(.white).frame(width: 28, height: 28) }
+                    else if model.countdown > 0 { Image(systemName: "xmark").font(.system(size: 22, weight: .bold)).foregroundStyle(.black) }
                     else if model.panoramaTakingPhoto || (model.busy && !model.panoramaRunning) || model.configuring { ProgressView().tint(.black) }
                 }
                 .frame(width: portraitDeck ? 72 : 76, height: portraitDeck ? 72 : 76)
@@ -1484,10 +1545,17 @@ struct CameraView: View {
                 }
             }
         }
-        .accessibilityLabel(model.panoramaRunning ? (model.panoramaMethod == .sweep ? "Finish panorama" : "Add panorama photo") : model.mode == .photo ? "Take photo" : model.camera.recording ? "Stop recording" : "Start recording")
+        .accessibilityLabel(shutterLabel)
         .accessibilityValue(model.shutterStatus)
         .disabled(!model.canShutter)
         .opacity(model.canShutter ? 1 : 0.4)
+    }
+
+    private var shutterLabel: String {
+        if model.countdown > 0 { return "Cancel timer" }
+        if model.panoramaRunning { return model.panoramaMethod == .sweep ? "Finish panorama" : "Add panorama photo" }
+        if model.mode == .photo { return model.panoramaSelected ? "Start panorama" : "Take photo" }
+        return model.camera.recording ? "Stop recording" : "Start recording"
     }
 
     @ViewBuilder private var stitchFinishControl: some View {
@@ -1609,8 +1677,21 @@ struct CameraView: View {
         Button("Discard", role: .destructive) { confirmDiscard = true }
     }
 
+    private var adjustingLiveImage: Bool {
+        guard showsCaptureInfo, !showsRecent, !model.reviewingBurst, let page = toolPath.last else { return false }
+        switch page {
+        case .exposure, .color, .manualFocus, .focus, .guides: return true
+        default: return false
+        }
+    }
+
     private var toolPanelHeight: CGFloat {
-        showsRecent && model.recent?.isVideo == true && !textSize.isAccessibilitySize ? 400 : .infinity
+        if textSize.isAccessibilitySize { return .infinity }
+        if showsRecent && model.recent?.isVideo == true { return 400 }
+        if portraitDeck && adjustingLiveImage {
+            return min(390, max(240, viewport.height * 0.46))
+        }
+        return .infinity
     }
 
     private var captureInfo: some View {
@@ -1621,7 +1702,7 @@ struct CameraView: View {
                         Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }.accessibilityLabel("Back")
                 }
-                Text(toolPath.last?.rawValue ?? "Camera controls").font(.headline)
+                Text(toolPath.last == .focus ? focusPageTitle : (toolPath.last?.rawValue ?? "Camera controls")).font(.headline)
                     .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
                 Spacer()
                 if toolPath.last == .toolbar {
@@ -1642,6 +1723,17 @@ struct CameraView: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
+    private var dualTargetPicker: some View {
+        Picker("Adjust camera", selection: Binding(get: { selectedDualIndex }, set: { index in
+            if let large = largeDualIndex, large != index { swapCompanion(index) }
+            else { selectedDualIndex = index }
+        })) {
+            Text(dualLensName(0)).tag(0)
+            Text(dualLensName(1)).tag(1)
+        }.pickerStyle(.segmented).padding(.vertical, 6)
+            .disabled(!model.canConfigure)
+    }
+
     private func settingsLink(_ title: String, icon: String, value: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
@@ -1659,20 +1751,19 @@ struct CameraView: View {
     }
 
     private var visualModePicker: some View {
-        let selected = model.mode == .video ? 2 : (model.panoramaSelected ? 1 : 0)
-        let titles = ["Photo", "Pano", "Video"]
-        let icons = ["camera", "pano", "video"]
+        let selected = selectedModeIndex
         return HStack(spacing: 4) {
-            ForEach(titles.indices, id: \.self) { index in
+            ForEach(Self.modes.indices, id: \.self) { index in
                 Button { model.chooseCaptureMode(index) } label: {
                     VStack(spacing: 5) {
-                        Image(systemName: icons[index]).font(.title3)
-                        Text(titles[index]).font(.caption.weight(.semibold))
+                        Image(systemName: Self.modes[index].icon).font(.title3)
+                        Text(Self.modes[index].title).font(.caption.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity, minHeight: 56)
                     .foregroundStyle(index == selected ? Color.black : .white)
                     .background(index == selected ? selection : .clear, in: RoundedRectangle(cornerRadius: 10))
-                }.accessibilityAddTraits(index == selected ? .isSelected : [])
+                }.accessibilityLabel(index == 1 ? "Panorama" : Self.modes[index].title)
+                    .accessibilityAddTraits(index == selected ? .isSelected : [])
             }
         }.padding(4).background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
             .buttonStyle(.plain).accessibilityElement(children: .contain).accessibilityLabel("Capture mode")
@@ -1708,15 +1799,17 @@ struct CameraView: View {
                 Button { toolPath.append(.shoot) } label: {
                     shootingTile("Shot style", icon: "camera.filters", value: shotStyleLabel)
                 }
-                Menu {
-                    Picker("Flash", selection: model.controlBinding.flash) {
-                        Text("Off").tag(AVCaptureDevice.FlashMode.off)
-                        Text("Auto").tag(AVCaptureDevice.FlashMode.auto)
-                        Text("On").tag(AVCaptureDevice.FlashMode.on)
+                if model.canUseFlash {
+                    Menu {
+                        Picker("Flash", selection: model.controlBinding.flash) {
+                            Text("Off").tag(AVCaptureDevice.FlashMode.off)
+                            Text("Auto").tag(AVCaptureDevice.FlashMode.auto)
+                            Text("On").tag(AVCaptureDevice.FlashMode.on)
+                        }
+                    } label: {
+                        shootingTile("Flash", icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill", value: flashLabel)
                     }
-                } label: {
-                    shootingTile("Flash", icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill", value: model.controls.flash == .off ? "Off" : model.controls.flash == .auto ? "Auto" : "On")
-                }.disabled(!model.camera.flashAvailable || model.camera.dualEnabled)
+                }
             }
         }.buttonStyle(.plain)
     }
@@ -1740,7 +1833,7 @@ struct CameraView: View {
             }.toggleStyle(.button)
             if model.mode == .video {
                 Button(action: model.cycleVideoStabilization) {
-                    shootingTile("Video stabilization", icon: "viewfinder", value: smoothingState)
+                    shootingTile("Video stabilization", icon: "viewfinder", value: stabilizationValue)
                 }.disabled(!model.canConfigure)
             } else {
                 Toggle(isOn: $smoothPhotoPreview) {
@@ -1749,6 +1842,9 @@ struct CameraView: View {
             }
         }.buttonStyle(.plain)
     }
+
+    private var supportsDepthTools: Bool { !model.camera.dualEnabled && !model.panoramaSelected }
+    private var focusPageTitle: String { supportsDepthTools ? "Focus & depth" : "Focus & metering" }
 
     @ViewBuilder private func toolPage(_ page: CameraToolPage) -> some View {
         Group {
@@ -1759,6 +1855,9 @@ struct CameraView: View {
                     CameraSettingsSection("Camera") {
                         visualModePicker
                         let index: Int? = model.camera.dualEnabled ? selectedDualIndex : nil
+                        if model.camera.dualEnabled {
+                            dualTargetPicker
+                        }
                         let zoom = zoomState(index)
                         if zoom.maximum > zoom.minimum {
                             LabeledContent {
@@ -1769,7 +1868,7 @@ struct CameraView: View {
                             Slider(value: Binding(get: { zoom.value }, set: { value in
                                 model.engine.setZoom(value, deviceID: zoom.deviceID, dualIndex: index)
                             }), in: zoom.minimum...zoom.maximum)
-                                .accessibilityLabel("Zoom").accessibilityValue(zoomText(zoom.value))
+                                .accessibilityLabel(index.map { dualLensName($0) + " zoom" } ?? "Zoom").accessibilityValue(zoomText(zoom.value))
                         }
                         if focusIsLocked(index) {
                             Button("Unlock focus") { model.unlockFocus(index) }
@@ -1778,8 +1877,10 @@ struct CameraView: View {
                     CameraSettingsSection("Framing") {
                         framingTiles
                         if showHelp { Text(smoothingExplanation).font(.footnote).foregroundStyle(.secondary) }
+                        if model.mode == .photo {
+                            settingsLink(focusPageTitle, icon: "viewfinder") { toolPath.append(.focus) }
+                        }
                         if model.mode == .photo && !model.camera.dualEnabled {
-                            settingsLink("Focus & depth", icon: "square.3.layers.3d") { toolPath.append(.focus) }
                             settingsLink("Guides", icon: "waveform.path", value: model.camera.analysisMode + (spatialGuidesPaused ? " · Paused" : "")) { toolPath.append(.guides) }
                         }
                     }
@@ -1798,9 +1899,7 @@ struct CameraView: View {
                         }.disabled(!model.canConfigure)
                     }
                     CameraSettingsSection("Image adjustments") {
-                        settingsLink("Exposure", icon: "sun.max", value: model.camera.dualEnabled
-                            ? "\(dualLensName(selectedDualIndex)) · \(String(format: "%+.1f EV", model.dualBrightness[selectedDualIndex]))"
-                            : String(format: "%+.1f EV", model.exposureBias)) { toolPath.append(.exposure) }
+                        settingsLink("Exposure", icon: "sun.max", value: exposureSummary) { toolPath.append(.exposure) }
                         if !model.camera.dualEnabled {
                             settingsLink("White balance", icon: "paintpalette", value: model.controls.automaticWhiteBalance ? "Auto" : "Manual") { toolPath.append(.color) }
                             settingsLink("Focus", icon: "viewfinder", value: model.controls.automaticFocus ? "Auto" : "Manual") { toolPath.append(.manualFocus) }
@@ -1810,7 +1909,7 @@ struct CameraView: View {
                         settingsLink("Long exposure", icon: "sparkles", value: model.captureStyle == "Long Exposure" ? "On" : "Off") { toolPath.append(.longExposure) }
                             .disabled(!model.canConfigure)
                     }
-                    if quickAccess && showQuickControls {
+                    if quickAccess && showQuickControls && !visibleShortcuts.isEmpty {
                         CameraSettingsSection("Shortcuts") { menuShortcuts }
                     }
                     CameraSettingsSection("App") {
@@ -1867,12 +1966,13 @@ struct CameraView: View {
                         Text("\(model.camera.analysisMode) is paused. Turn off preview stabilization to use it, or choose Histogram.").font(.footnote)
                     }
                     Text("Peaking and highlight guides pause while preview stabilization is on. Histogram remains available.").font(.footnote)
-                    Text("One guide at a time. Eye focus turns off while guides are active. Guides pause when your iPhone is warm and never appear in saved photos.").font(.footnote)
+                    Text("Use one guide at a time. Guides turn off eye focus. If your iPhone gets too warm, both turn off. Guides stay out of saved photos.").font(.footnote)
                 }
             case .exposure, .color, .manualFocus:
                 CompactToolLayout {
                     if model.camera.dualEnabled && page == .exposure {
                         let index = selectedDualIndex
+                        dualTargetPicker
                         Text(dualLensName(index) + " brightness")
                             .foregroundStyle(selection)
                         Slider(value: Binding(get: { model.dualBrightness[index] }, set: { model.setDualBrightness($0, index: index) }), in: -2...2, step: 0.1)
@@ -1936,12 +2036,14 @@ struct CameraView: View {
                 model.resetFocusAndMetering()
             }.buttonStyle(.bordered).disabled(!model.canConfigure)
                 .accessibilityHint("Restores autofocus and centers automatic metering. Keeps framing, manual exposure, white balance and shot style.")
-            featureButton(model.camera.eyeFocusEnabled ? "Turn off eye focus" : "Eye focus · Beta", icon: "eye", detail: "Experimental. Follows an eye on the largest face in rear Photo mode.") {
-                if model.camera.eyeFocusEnabled { model.setEyeFocus(false) } else { useTool(.eye) }
-            }
-            if model.camera.lenses.contains(where: { $0.name == "Depth" || $0.name == "Front Depth" }) {
-                featureButton(model.camera.depthEnabled ? "Turn off depth" : "Depth capture", icon: "square.3.layers.3d", detail: "Switches to a depth-capable camera. Saves depth without adding blur.") {
-                    if model.camera.depthEnabled { model.engine.setDepthEnabled(false) } else { useTool(.depth) }
+            if supportsDepthTools {
+                featureButton(model.camera.eyeFocusEnabled ? "Turn off eye focus" : "Eye focus · Beta", icon: "eye", detail: "Follows an eye on the largest face in rear Photo mode.") {
+                    if model.camera.eyeFocusEnabled { model.setEyeFocus(false) } else { useTool(.eye) }
+                }
+                if model.camera.lenses.contains(where: { $0.name == "Depth" || $0.name == "Front Depth" }) {
+                    featureButton(model.camera.depthEnabled ? "Turn off depth" : "Depth capture", icon: "square.3.layers.3d", detail: "Switches to a depth-capable camera. Saves depth without adding blur.") {
+                        if model.camera.depthEnabled { model.engine.setDepthEnabled(false) } else { useTool(.depth) }
+                    }
                 }
             }
         case .timer:
@@ -1949,7 +2051,7 @@ struct CameraView: View {
             Picker("Shutter delay", selection: $model.timerSeconds) {
                 Text("Off").tag(0); Text("3 sec").tag(3); Text("10 sec").tag(10)
             }.pickerStyle(.segmented)
-            Text("The timer turns off after use. Leaving the app cancels an active countdown.").font(.footnote)
+            Text("Tap the shutter again to cancel. The timer turns off after one shot or when you leave the app during the countdown.").font(.footnote)
             Button("Ready") { showsCaptureInfo = false }.buttonStyle(.borderedProminent).foregroundStyle(.black)
         case .video:
             VideoQualityControls(model: model)
@@ -2015,7 +2117,7 @@ struct CameraView: View {
             Text("\(originalAspectLabel) is the original photo ratio: the whole camera frame, without cropping. 1:1 and 16:9 preview the crop that will be saved. Ratios are named with the longer side first in either orientation. Video uses its recording format; panoramas keep their own framing.").font(.caption)
             Text("Zoom shortcuts follow this phone’s lenses and reported sensor-crop capabilities. Intermediate zoom can crop or enlarge the image; greater magnification does not always mean more detail.").font(.caption)
             LabeledContent("Capture status", value: model.shutterStatus)
-            LabeledContent("Mode", value: model.mode.rawValue)
+            LabeledContent("Mode", value: model.panoramaSelected ? "Panorama" : model.mode.rawValue)
             if model.captureStyle == "Night" { Text("Night is experimental: up to four frames for Single Photo or three pairs for Dual Shot, at up to 12 MP per frame. Changed or blurred frames are rejected. Merged views and reference originals are saved; unsuitable sequences keep originals.").font(.caption) }
             LabeledContent("Lens", value: model.selectedLens?.name ?? "Unavailable")
             LabeledContent("Resolution", value: model.mode == .photo ? model.camera.resolution : model.camera.videoLabel)
@@ -2069,7 +2171,7 @@ struct CameraView: View {
     }
     private let deviceChecks = [
         "Layout: check Photo, Pano and Video with controls shown and collapsed. Global controls appear once at the top; modes and shutter stay at the bottom. In Dual, use each lens chip to adjust that camera and test all four inset corners.",
-        "Control explanations: hold Flash and Camera controls. An explanation should appear without changing a setting. Tap normally afterwards. Repeat with VoiceOver using Explain control, and verify the shutter still captures with a normal tap.",
+        "Hold Flash to see its explanation. Hold Camera controls to customize the toolbar. Verify that a short tap still opens the controls and that VoiceOver announces both actions.",
         "Focus lock: hold to lock focus separately on each supported Dual lens. Rotate the phone: the lock indicator must remain accurate. Tap one lock to resume autofocus on that lens only, leaving the other lens and brightness unchanged. Fixed-focus lenses must not offer Unlock.",
         "Overlays: aim at bright white and dark scenes. Check that controls and messages remain readable without broad black panels covering either preview. Check the panorama guidance overlay. Collapse and restore controls; capture failures and recording state must remain visible.",
         "Endurance: run 10 rounds of Photo → Dual → Panorama → Video → Photo. Take one photo or pair in each photo mode and a 10-second video. Finish each save before switching. Export diagnostics if the preview freezes or the app closes; after relaunch, export before repeating the test.",
@@ -2220,6 +2322,7 @@ private struct PhotoRescueView: View {
         .onChange(of: scenePhase) { _, phase in if phase != .active { model.suspendProcessing() } }
         .onChange(of: selection) { _, item in
             guard let item else { return }
+            selection = nil
             showsOriginal = false
             Task { await model.load(item) }
         }
@@ -2309,13 +2412,13 @@ private struct ManualCameraControls: View {
                 }
                 LabeledContent("Actual exposure", value: model.camera.exposureLabel)
 
-                if model.controls.automaticExposure {
+                if model.controls.automaticExposure || !model.camera.customExposureAvailable {
                     HStack {
                         Text("Brightness")
                         Slider(value: $model.exposureBias, in: -2...2, step: 0.1).accessibilityLabel("Exposure compensation")
                     }
                 }
-                if model.mode == .photo && model.camera.flashAvailable && !model.panoramaSelected {
+                if model.canUseFlash {
                     Picker("Flash", selection: model.controlBinding.flash) {
                         Text("Off").tag(AVCaptureDevice.FlashMode.off); Text("Auto").tag(AVCaptureDevice.FlashMode.auto); Text("On").tag(AVCaptureDevice.FlashMode.on)
                     }.pickerStyle(.segmented)
@@ -2361,6 +2464,10 @@ private struct BurstReview: View {
                 Button("Discard", role: .destructive) { confirmDiscard = true }.frame(minHeight: 44)
             }.padding(.horizontal)
             CompactToolLayout {
+                if !model.recoveryProtected {
+                    Label("Keep Pixda open. These photos have no recovery copy. Free storage and save them now.", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(.orange)
+                }
                 if model.burstPreviews.indices.contains(model.selectedBurstIndex) {
                     Image(uiImage: model.burstPreviews[model.selectedBurstIndex])
                         .resizable().scaledToFit().frame(height: 140)
@@ -2370,13 +2477,14 @@ private struct BurstReview: View {
                     ForEach(model.burstPreviews.indices, id: \.self) { index in
                         Button { model.selectedBurstIndex = index } label: {
                             VStack(spacing: 4) {
-                                Image(uiImage: model.burstPreviews[index]).resizable().scaledToFit().frame(height: 90)
+                                Image(uiImage: model.burstPreviews[index]).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: 90)
                                 Text(index == model.recommendedBurstIndex ? "Suggested" : "Frame \(index + 1)").font(.caption)
                             }
                             .padding(5)
                             .background(model.selectedBurstIndex == index ? CameraAppearance.selection.opacity(0.35) : .clear, in: RoundedRectangle(cornerRadius: 8))
                         }
                         .accessibilityLabel("Frame \(index + 1)\(index == model.recommendedBurstIndex ? ", suggested" : "")")
+                        .accessibilityAddTraits(model.selectedBurstIndex == index ? .isSelected : [])
                     }
                 }
                 Text(model.recommendedBurstIndex < 0 ? "Automatic ranking paused while your iPhone cools. Compare the frames and choose your favorite." : "The suggestion uses face quality and image detail on this iPhone. Compare the frames and choose your favorite.")
@@ -2572,7 +2680,14 @@ private struct RecentCaptureView: View {
     @State private var selection = 0
     @State private var comparing = true
     @State private var comparisonFirst = 0
-    @State private var comparisonSecond = 1
+    @State private var comparisonSecond: Int
+
+    init(record: CaptureStore.Record, close: @escaping () -> Void) {
+        self.record = record
+        self.close = close
+        _comparisonSecond = State(initialValue: RecentComparison.secondIndex(labels: record.photos.map(\.label)))
+    }
+
     @AppStorage("camera.captureDetails") private var showDetails = false
     var body: some View {
         Group {
@@ -2631,7 +2746,14 @@ private struct RecentCaptureView: View {
                     Text("Details stay with this iPhone’s local recent/recovery copy.").font(.caption2)
                 }
                 if record.photos.count >= 2 {
-                    Button(comparing ? "Show one photo" : "Compare photos") { comparing.toggle() }.frame(minHeight: 44)
+                    Button(comparing ? "Show one photo" : "Compare photos") {
+                        if comparing && selection != comparisonFirst && selection != comparisonSecond {
+                            selection = comparisonFirst
+                        } else if !comparing && selection != comparisonSecond {
+                            comparisonFirst = selection
+                        }
+                        comparing.toggle()
+                    }.frame(minHeight: 44)
                 }
                 if record.photos.count > 2 && comparing {
                     ViewThatFits(in: .horizontal) {
@@ -2651,9 +2773,6 @@ private struct RecentCaptureView: View {
                 if let url = URL(string: "photos-redirect://") { openURL(url) }
             }.frame(minHeight: 44).buttonStyle(.bordered)
         }.padding(12)
-        .onAppear {
-            comparisonSecond = RecentComparison.secondIndex(labels: record.photos.map(\.label))
-        }
     }
 
     @ViewBuilder private var comparisonPickers: some View {

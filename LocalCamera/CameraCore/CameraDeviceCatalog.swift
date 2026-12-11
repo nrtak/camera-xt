@@ -64,15 +64,18 @@ enum ZoomShortcuts {
             guard let base = lens.zoomFactor, base.isFinite, base > 0 else { continue }
             choices.append(ZoomShortcut(lens: lens, multiplier: 1))
             for factor in lens.secondaryZooms where factor.isFinite && factor > 1 && factor <= lens.maximumZoom {
+                guard (base * factor).isFinite else { continue }
                 choices.append(ZoomShortcut(lens: lens, multiplier: factor))
             }
         }
+        // Rank physical stops first. Applying an epsilon inside the sort can break transitivity.
         choices.sort {
-            if abs($0.value - $1.value) < 0.01 { return $0.multiplier < $1.multiplier }
-            return $0.value < $1.value
+            if $0.multiplier != $1.multiplier { return $0.multiplier < $1.multiplier }
+            if $0.value != $1.value { return $0.value < $1.value }
+            return $0.lens.id < $1.lens.id
         }
         var unique: [ZoomShortcut] = []
         for choice in choices where !unique.contains(where: { abs($0.value - choice.value) < 0.01 }) { unique.append(choice) }
-        return unique
+        return unique.sorted { $0.value < $1.value }
     }
 }

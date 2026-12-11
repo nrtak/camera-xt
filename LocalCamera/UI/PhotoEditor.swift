@@ -178,15 +178,20 @@ enum PhotoEditRenderer {
     var count: Int { sources.count }
     func load(_ data: [Data]) async {
         guard !busy else { return }
-        suspend(); busy = true; message = nil; preview = nil; original = nil
-        sources = []; restoring = true; edits = PhotoAdjustments(); restoring = false
-        undoValues = []; redoValues = []; saved = false; exportedCount = 0
+        suspend(); busy = true; message = nil
         let token = NightWorkCancellation(); work = token
         do {
-            guard let first = data.first, data.count <= 2, data.allSatisfy({ $0.count <= 100_000_000 }) else { throw PhotoEditError.unsupported }
-            let rendered = try await PhotoEditRenderer.render(first, edits: edits, preview: true, cancellation: token)
-            guard !token.cancelled else { throw CancellationError() }
-            original = UIImage(data: rendered); preview = original; sources = data
+            guard let first = data.first, data.count <= 2,
+                  data.allSatisfy({ !$0.isEmpty && $0.count <= 100_000_000 && CGImageSourceCreateWithData($0 as CFData, nil) != nil })
+            else { throw PhotoEditError.unsupported }
+            let initial = PhotoAdjustments()
+            let rendered = try await PhotoEditRenderer.render(first, edits: initial, preview: true, cancellation: token)
+            guard !token.cancelled, !Task.isCancelled else { throw CancellationError() }
+            guard let image = UIImage(data: rendered) else { throw PhotoEditError.render }
+            // Only replace the current edits once a new photo has a usable preview.
+            restoring = true; edits = initial; restoring = false
+            undoValues = []; redoValues = []; saved = false; exportedCount = 0
+            original = image; preview = image; sources = data
         } catch { message = error is CancellationError ? "Editing paused. Choose the photo again." : error.localizedDescription }
         busy = false
     }
@@ -214,7 +219,7 @@ enum PhotoEditRenderer {
         }
     }
     func save() async {
-        guard loaded, !busy else { return }
+        guard loaded, !busy, !saved else { return }
         suspend(); busy = true; message = "Rendering full-resolution copies…"
         let value = edits, token = NightWorkCancellation(); work = token
         var completed = exportedCount
@@ -301,6 +306,7 @@ struct PhotoEditorView: View {
                     catch { model.message = error.localizedDescription }
                 }
                 .interactiveDismissDisabled(model.busy || (model.loaded && !model.saved && model.edits != PhotoAdjustments()))
+                .onChange(of: model.edits) { _, _ in compare = false }
                 .onDisappear { model.suspend() }
                 .onChange(of: scenePhase) { _, phase in if phase != .active { model.suspend() } else { model.resume() } }
                 .tint(CameraAppearance.selection).preferredColorScheme(.dark)

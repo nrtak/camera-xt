@@ -1506,6 +1506,78 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(choices.map(\.value), [1, 2])
         XCTAssertEqual(choices.last?.lens.id, "t")
     }
+    func testZoomOrderIsIndependentOfDiscoveryOrderAndOverflow() {
+        let wide = CameraLens(id: "main", name: "Wide", isFront: false, zoomFactor: 1,
+                              maximumZoom: 4, secondaryZooms: [1.995, 2.005, 3])
+        let tele = CameraLens(id: "tele", name: "Telephoto", isFront: false, zoomFactor: 2,
+                              maximumZoom: .greatestFiniteMagnitude, secondaryZooms: [.greatestFiniteMagnitude])
+        for lenses in [[wide, tele], [tele, wide]] {
+            let stops = ZoomShortcuts.make(lenses)
+            XCTAssertEqual(stops.map(\.value), [1, 2, 3])
+            XCTAssertEqual(stops.map(\.lens.id), ["main", "tele", "main"])
+        }
+    }
+
+    @MainActor
+    func testDualMeteringResetLeavesSingleCameraSettingsAlone() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        var snapshot = CameraSnapshot()
+        snapshot.dualEnabled = true
+        snapshot.flashAvailable = true
+        model.engine.onChange?(snapshot)
+        for _ in 0..<200 where !model.camera.dualEnabled { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.camera.dualEnabled)
+        XCTAssertFalse(model.canUseFlash)
+        model.exposureBias = 1
+        model.controls.automaticFocus = false
+        model.setDualBrightness(-1, index: 0)
+        model.setDualBrightness(0.5, index: 1)
+        XCTAssertEqual(model.dualBrightness, [-1, 0.5])
+        model.resetFocusAndMetering()
+        XCTAssertEqual(model.dualBrightness, [0, 0])
+        XCTAssertEqual(model.exposureBias, 1)
+        XCTAssertFalse(model.controls.automaticFocus)
+    }
+
+    @MainActor
+    func testFlashShortcutTracksAvailabilityAndBurst() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        var meter = CameraSnapshot()
+        meter.flashAvailable = true
+        model.engine.onMeter?(meter)
+        for _ in 0..<200 where !model.canUseFlash { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.canUseFlash)
+        model.burstEnabled = true
+        XCTAssertFalse(model.canUseFlash)
+        model.burstEnabled = false
+        XCTAssertTrue(model.canUseFlash)
+        meter.flashAvailable = false
+        model.engine.onMeter?(meter)
+        for _ in 0..<200 where model.canUseFlash { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(model.canUseFlash)
+    }
+
+    @MainActor
+    func testFailedEditorImportKeepsPreviousEditsAndUndo() async throws {
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 64)).image { context in
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        }
+        let editor = PhotoEditorModel()
+        await editor.load([try XCTUnwrap(image.pngData())])
+        editor.edits.exposure = 1
+        await editor.load([Data([1, 2, 3])])
+        XCTAssertTrue(editor.loaded)
+        XCTAssertNotNil(editor.original)
+        XCTAssertNotNil(editor.message)
+        XCTAssertEqual(editor.edits.exposure, 1)
+        editor.undo()
+        XCTAssertEqual(editor.edits, PhotoAdjustments())
+        editor.suspend()
+    }
+
     private var root: URL!
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1551,6 +1623,57 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(pending?.saved, true)
         XCTAssertEqual(pending?.photos.first?.data, Data([1, 2, 3]))
     }
+    func testEmptyMediaCannotReplaceProtectedPhoto() async throws {
+        let store = CaptureStore(root: root)
+        try await store.stage(photo())
+        var pair = photo("Pair")
+        pair.companions = [photo("Missing", bytes: [])]
+        for invalid in [pair, photo(bytes: [])] {
+            do { try await store.stage(invalid); XCTFail("Accepted empty photo") } catch { }
+        }
+        let empty = root.appendingPathComponent("empty.mov")
+        try Data().write(to: empty)
+        for invalid in [empty, root!] {
+            do { _ = try await store.stageVideo(invalid); XCTFail("Accepted empty or invalid movie") } catch { }
+        }
+        let pending = try await store.load("pending.plist")
+        XCTAssertEqual(pending?.photos.first?.data, Data([1, 2, 3]))
+    }
+
+    func testUnreadableJournalAndTruncatedPhotoRemainForRecovery() async throws {
+        let store = CaptureStore(root: root)
+        let journal = root.appendingPathComponent("pending.plist")
+        let empty = CaptureStore.Record(photos: [])
+        try PropertyListEncoder().encode(empty).write(to: journal)
+        do { _ = try await store.load("pending.plist"); XCTFail("Accepted empty journal") } catch { }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+        try await store.stage(photo())
+        let record = try await store.load("pending.plist", includingPhotos: false)
+        let file = try XCTUnwrap(record?.photos.first?.fileName)
+        try Data().write(to: root.appendingPathComponent(file))
+        do { _ = try await store.load("pending.plist"); XCTFail("Accepted truncated photo") } catch { }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: journal.path))
+    }
+
+    @MainActor
+    func testTruncatedMovieRequiresRecoveryBeforeDuplicateConfirmation() async throws {
+        let store = CaptureStore(root: root)
+        let source = root.appendingPathComponent("source.mov")
+        try Data([1, 2]).write(to: source)
+        let file = try await store.stageVideo(source)
+        try await store.beginSave()
+        try Data().write(to: file)
+        let model = CameraViewModel(store: store)
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.canUseRecovery)
+        XCTAssertFalse(model.saveNeedsConfirmation)
+        XCTAssertNil(model.pendingVideo)
+        try Data([3, 4]).write(to: file)
+        await model.retrySave()
+        XCTAssertEqual(model.pendingVideo, file)
+        XCTAssertTrue(model.saveNeedsConfirmation)
+    }
+
     func testCorruptRecoveryIsNotSilentlyDiscarded() async throws {
         let file = root.appendingPathComponent("pending.plist")
         let invalid = Data("invalid capture journal".utf8)

@@ -278,6 +278,7 @@ struct CameraSnapshot {
     var resolution = "—"
     var running = false
     var message: String?
+    var previewUnavailable = false
     var dualAvailable = false
     var dualEnabled = false
     var dualMode: DualShotMode = .detail
@@ -353,6 +354,9 @@ final class CaptureSessionManager {
     var onWarning: ((String) -> Void)?
     var onMovie: ((Result<URL, Error>) -> Void)?
     private var controls = CameraControls()
+    // Keep metering preferences separate even when the same device serves both layouts.
+    private var singleBias: Float = 0
+    private var dualBias: [Float] = [0, 0]
     private var meterTimer: DispatchSourceTimer?
     private var burstRunning = false
     private var pendingMemoryFallback = false
@@ -401,6 +405,7 @@ final class CaptureSessionManager {
                                              object: nil, queue: nil) { [weak self] notification in
             self?.queue.async { [weak self] in
                 guard let self, notification.object as? AVCaptureSession === self.activeSession else { return }
+                self.focusRequests.removeAll()
                 CameraDiagnostics.shared.record(.interrupted)
                 self.publish(message: "Camera interrupted. It will resume when available.")
             }
@@ -451,7 +456,9 @@ final class CaptureSessionManager {
                 else if !self.snapshot.dualEnabled { try self.restoreSingleCamera() }
                 self.finishMemoryCleanupIfIdle()
                 self.connectPreview()
-                if let analyzer = self.analyzer { self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
+                if let analyzer = self.analyzer, !self.analysisPausedForSmoothing {
+                    self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue)
+                }
                 if let tracker = self.eyeTracker { self.eyeOutput.setSampleBufferDelegate(tracker, queue: tracker.queue) }
                 if !self.activeSession.isRunning { self.activeSession.startRunning() }
                 self.startMetering()
@@ -464,6 +471,7 @@ final class CaptureSessionManager {
         queue.async {
             CameraDiagnostics.shared.record(.sessionStop)
             self.wantsRunning = false
+            self.focusRequests.removeAll()
             self.recoveryPending = false
             self.analysisOutput.setSampleBufferDelegate(nil, queue: nil)
             self.eyeOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -536,9 +544,14 @@ final class CaptureSessionManager {
     private func checkPreviewHealth() {
         let layers = [preview, snapshot.dualEnabled ? secondaryPreview : nil].compactMap { $0 }
         let expected = snapshot.dualEnabled ? 2 : 1
+        let previewing = layers.count == expected && layers.allSatisfy(\.isPreviewing)
+        if previewFailureReported && previewing {
+            previewFailureReported = false
+            publish()
+        }
         let eligible = wantsRunning && activeSession.isRunning && !activeSession.isInterrupted &&
             !burstRunning && processor == nil && movieProcessor == nil && !dual.busy && layers.count == expected
-        if previewHealth.shouldRestart(previewing: layers.allSatisfy(\.isPreviewing), eligible: eligible,
+        if previewHealth.shouldRestart(previewing: previewing, eligible: eligible,
                                        now: ProcessInfo.processInfo.systemUptime) {
             CameraDiagnostics.shared.record(.previewStalled, configuration: diagnosticConfiguration)
             restartIdlePreview()
@@ -587,7 +600,7 @@ final class CaptureSessionManager {
     func select(_ id: String, zoom: Double = 1) {
         queue.async {
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode, !self.dual.busy, !self.snapshot.dualEnabled, let oldInput = self.input,
-                  let device = self.devices.first(where: { $0.uniqueID == id }) else { return }
+                  let device = self.devices.first(where: { $0.uniqueID == id }) else { self.publish(); return }
             if oldInput.device.uniqueID == device.uniqueID {
                 do {
                     try self.applyZoom(zoom, to: device, animated: !UIAccessibility.isReduceMotionEnabled)
@@ -596,6 +609,7 @@ final class CaptureSessionManager {
                 catch { self.publish(message: error.localizedDescription) }
                 return
             }
+            self.focusRequests.removeAll()
             self.disableAnalysis()
             self.disableEyeFocus()
             do {
@@ -690,6 +704,7 @@ final class CaptureSessionManager {
             Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
         }
         snapshot.nativePhotoDimensions = []
+        snapshot.resolution = "Unavailable"
         if let size = sizes.last {
             snapshot.nativePhotoDimensions = [size]
             output.maxPhotoDimensions = size
@@ -719,27 +734,32 @@ final class CaptureSessionManager {
                 }
                 return
             }
-            guard self.session.isRunning, !self.session.isInterrupted, !self.snapshot.videoMode, self.processor == nil else {
-                completion(.failure(CameraFailure.unavailable))
-                return
+            // A format change or interruption can invalidate the previously configured output.
+            guard self.wantsRunning, self.session.isRunning, !self.session.isInterrupted,
+                  !self.snapshot.videoMode, self.processor == nil, let device = self.input?.device,
+                  let connection = self.output.connection(with: .video), connection.isEnabled, connection.isActive,
+                  let codec = [AVVideoCodecType.hevc, .jpeg].first(where: { self.output.availablePhotoCodecTypes.contains($0) })
+            else { completion(.failure(CameraFailure.unavailable)); return }
+            let sizes = device.activeFormat.supportedMaxPhotoDimensions
+            let maximum = self.output.maxPhotoDimensions
+            guard sizes.contains(where: { $0.width == maximum.width && $0.height == maximum.height }) else {
+                completion(.failure(CameraFailure.unavailable)); return
             }
-            if let connection = self.output.connection(with: .video), connection.isVideoOrientationSupported {
-                connection.videoOrientation = orientation
-            }
-            let codec: AVVideoCodecType = self.output.availablePhotoCodecTypes.contains(.hevc) ? .hevc : .jpeg
+            if connection.isVideoOrientationSupported { connection.videoOrientation = orientation }
             let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: codec])
             if night || panorama || speed {
-                guard let device = self.input?.device,
-                      let size = NightCapturePolicy.photoSize(device.activeFormat.supportedMaxPhotoDimensions,
-                                                             maximum: self.output.maxPhotoDimensions) else {
+                guard let size = NightCapturePolicy.photoSize(sizes, maximum: maximum) else {
                     completion(.failure(CameraFailure.unavailable)); return
                 }
                 settings.maxPhotoDimensions = size
-            } else { settings.maxPhotoDimensions = self.output.maxPhotoDimensions }
-            settings.photoQualityPrioritization = panorama ? .speed : night ? .quality : speed || self.input?.device.exposureMode == .custom ? .speed : .quality
+            } else { settings.maxPhotoDimensions = maximum }
+            settings.photoQualityPrioritization = panorama ? .speed : night ? .quality : speed || device.exposureMode == .custom ? .speed : .quality
             settings.isDepthDataDeliveryEnabled = !night && !panorama && self.snapshot.depthEnabled && self.output.isDepthDataDeliveryEnabled
             settings.embedsDepthDataInPhoto = settings.isDepthDataDeliveryEnabled
-            if !night && !panorama && self.input?.device.isFlashAvailable == true && self.output.supportedFlashModes.contains(self.controls.flash) { settings.flashMode = self.controls.flash }
+            if !night && !panorama && !self.burstRunning && device.isFlashAvailable &&
+                self.output.supportedFlashModes.contains(self.controls.flash) {
+                settings.flashMode = self.controls.flash
+            }
             let lensLabel = self.snapshot.lenses.first(where: { $0.id == self.snapshot.selectedID })?.name ?? "Camera"
             let processor = PhotoCaptureProcessor(expectsDepth: settings.isDepthDataDeliveryEnabled) { [weak self] result in
                 guard let self = self else { return }
@@ -773,7 +793,8 @@ final class CaptureSessionManager {
             $0.device.isFocusPointOfInterestSupported && $0.device.isFocusModeSupported(.continuousAutoFocus)
         } : [false, false]
         snapshot.running = activeSession.isRunning && !activeSession.isInterrupted
-        snapshot.message = message
+        snapshot.previewUnavailable = previewFailureReported
+        snapshot.message = message ?? (previewFailureReported ? "Preview unavailable. Tap Retry camera." : nil)
         onChange?(snapshot)
     }
 
@@ -815,7 +836,7 @@ final class CaptureSessionManager {
                 }
             }
             self.analyzer = analyzer
-            self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue)
+            if self.wantsRunning { self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
             self.session.commitConfiguration()
             self.snapshot.analysisMode = mode
             self.updateAnalysisForPreviewStabilization()
@@ -842,7 +863,7 @@ final class CaptureSessionManager {
         analysisPausedForSmoothing = paused
         if let analyzer {
             // Detach the delegate to avoid processing frames that cannot be displayed accurately.
-            if paused { analysisOutput.setSampleBufferDelegate(nil, queue: nil) }
+            if paused || !wantsRunning { analysisOutput.setSampleBufferDelegate(nil, queue: nil) }
             else { analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
         }
         onAnalysis?(nil, [])
@@ -851,7 +872,7 @@ final class CaptureSessionManager {
     func setEyeFocus(_ enabled: Bool) {
         queue.async {
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil else { return }
-            self.disableAnalysis()
+            if enabled { self.disableAnalysis() }
             self.disableEyeFocus()
             guard enabled, self.snapshot.eyeFocusAvailable, let device = self.input?.device else { self.publish(); return }
             self.session.beginConfiguration()
@@ -890,7 +911,7 @@ final class CaptureSessionManager {
             }
             tracker.setOrientation(self.interfaceOrientation)
             self.eyeTracker = tracker
-            self.eyeOutput.setSampleBufferDelegate(tracker, queue: tracker.queue)
+            if self.wantsRunning { self.eyeOutput.setSampleBufferDelegate(tracker, queue: tracker.queue) }
             self.session.commitConfiguration()
             self.snapshot.eyeFocusEnabled = true
             self.controls.automaticFocus = true
@@ -948,6 +969,7 @@ final class CaptureSessionManager {
     }
 
     private func disconnectPreviews() {
+        focusRequests.removeAll()
         previewStabilizationObservations.removeAll()
         for layer in [preview, secondaryPreview].compactMap({ $0 }) {
             if let connection = layer.connection { layer.session?.removeConnection(connection) }
@@ -1114,7 +1136,9 @@ final class CaptureSessionManager {
     func setDualEnabled(_ enabled: Bool, reason: String? = nil, mode: DualShotMode? = nil,
                         resumeSingleCamera: Bool = true, singleLensID: String? = nil) {
         queue.async {
-            guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode, !self.dual.busy, enabled != self.snapshot.dualEnabled || (enabled && mode != nil && mode != self.snapshot.dualMode) else { return }
+            guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode,
+                  !self.dual.busy, enabled != self.snapshot.dualEnabled || (enabled && mode != nil && mode != self.snapshot.dualMode)
+            else { self.publish(); return }
             self.recoveryPending = false
             let transitionStarted = ProcessInfo.processInfo.systemUptime
             CameraDiagnostics.shared.record(enabled ? .dualMode : .photoMode)
@@ -1149,7 +1173,9 @@ final class CaptureSessionManager {
                 if enabled && self.dual.session.hardwareCost > 1 { throw DualPhotoCamera.Failure.overloaded }
                 if enabled {
                     // Paired capture uses automatic metering independently for each sensor.
-                    for input in self.dual.inputs { try self.applyControls(to: input.device, automatic: true) }
+                    for (index, input) in self.dual.inputs.enumerated() {
+                        try self.applyControls(to: input.device, dualIndex: index)
+                    }
                 } else if let device = self.input?.device { try self.applyControls(to: device) }
                 // A transition to video will start the single session after configuring it.
                 if self.wantsRunning && (enabled || resumeSingleCamera) { self.activeSession.startRunning() }
@@ -1168,6 +1194,7 @@ final class CaptureSessionManager {
                 self.snapshot.selectedID = self.input?.device.uniqueID
                 do {
                     try self.restoreSingleCamera()
+                    if let device = self.input?.device { try self.applyControls(to: device) }
                     self.connectPreview()
                     if self.wantsRunning { self.session.startRunning() }
                     self.publish(message: error.localizedDescription)
@@ -1180,20 +1207,27 @@ final class CaptureSessionManager {
 
     func focus(at point: CGPoint, locked: Bool, dualIndex: Int? = nil, exposureOnly: Bool = false) {
         queue.async {
-            guard !self.burstRunning, self.processor == nil, !self.dual.busy else { return }
-            if !exposureOnly {
-                if self.snapshot.eyeFocusEnabled { self.disableEyeFocus() }
-                self.controls.automaticFocus = true; self.controls.facePriority = false
-            } else { self.controls.automaticExposure = true }
+            guard self.wantsRunning, !self.burstRunning, self.processor == nil, !self.dual.busy,
+                  self.snapshot.dualEnabled == (dualIndex != nil) else { return }
             let devices: [AVCaptureDevice]
             if self.snapshot.dualEnabled {
                 guard let index = dualIndex, self.dual.inputs.indices.contains(index) else { return }
                 devices = [self.dual.inputs[index].device]
-            } else { devices = [self.input?.device].compactMap { $0 } }
+            } else {
+                guard let device = self.input?.device else { return }
+                devices = [device]
+                if exposureOnly {
+                    self.controls.automaticExposure = true
+                } else {
+                    if self.snapshot.eyeFocusEnabled { self.disableEyeFocus() }
+                    self.controls.automaticFocus = true
+                    self.controls.facePriority = false
+                }
+            }
             do {
                 for device in devices {
                     try device.lockForConfiguration()
-                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                    if !exposureOnly && device.isFocusModeSupported(.continuousAutoFocus) {
                         device.automaticallyAdjustsFaceDrivenAutoFocusEnabled = false
                         device.isFaceDrivenAutoFocusEnabled = false
                     }
@@ -1249,6 +1283,7 @@ final class CaptureSessionManager {
     private func finishFocusLock(_ device: AVCaptureDevice, request: UUID, attempts: Int) {
         queue.asyncAfter(deadline: .now() + 0.15) {
             guard self.focusRequests[device.uniqueID] == request, self.wantsRunning,
+                  self.activeSession.isRunning, !self.activeSession.isInterrupted,
                   (self.snapshot.dualEnabled ? self.dual.inputs.map(\.device) : [self.input?.device].compactMap { $0 }).contains(device) else { return }
             if attempts < 3 || device.isAdjustingFocus {
                 if attempts < 25 { self.finishFocusLock(device, request: request, attempts: attempts + 1) }
@@ -1266,18 +1301,23 @@ final class CaptureSessionManager {
 
     func setExposureBias(_ value: Float, dualIndex: Int? = nil) {
         queue.async {
-            guard !self.burstRunning, self.processor == nil, !self.dual.busy else { return }
-            var devices = self.snapshot.dualEnabled ? self.dual.inputs.map(\.device) : [self.input?.device].compactMap { $0 }
+            guard value.isFinite else { return }
+            let device: AVCaptureDevice
             if let index = dualIndex {
-                guard self.snapshot.dualEnabled, devices.indices.contains(index) else { return }
-                devices = [devices[index]]
+                guard self.dualBias.indices.contains(index) else { return }
+                self.dualBias[index] = value
+                guard self.snapshot.dualEnabled, self.dual.inputs.indices.contains(index) else { return }
+                device = self.dual.inputs[index].device
+            } else {
+                self.singleBias = value
+                guard !self.snapshot.dualEnabled, let single = self.input?.device else { return }
+                device = single
             }
+            guard !self.burstRunning, self.processor == nil, !self.dual.busy else { return }
             do {
-                for device in devices {
-                    try device.lockForConfiguration()
-                    device.setExposureTargetBias(min(device.maxExposureTargetBias, max(device.minExposureTargetBias, value)))
-                    device.unlockForConfiguration()
-                }
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                self.applyBias(value, to: device)
             } catch { self.publish(message: error.localizedDescription) }
         }
     }
@@ -1335,6 +1375,7 @@ final class CaptureSessionManager {
                 self.publish()
                 return
             }
+            self.focusRequests.removeAll()
             self.disableAnalysis()
             self.disableEyeFocus()
             self.session.stopRunning()
@@ -1402,7 +1443,8 @@ final class CaptureSessionManager {
 
     func startRecording() {
         queue.async {
-            guard self.snapshot.videoMode, self.session.isRunning, !self.session.isInterrupted, self.movieProcessor == nil else {
+            guard self.wantsRunning, self.snapshot.videoMode, self.session.isRunning, !self.session.isInterrupted,
+                  self.movieProcessor == nil, !self.movie.isRecording else {
                 self.onMovie?(.failure(CameraFailure.unavailable)); return
             }
             if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized, let audio = self.audioInput {
@@ -1419,10 +1461,12 @@ final class CaptureSessionManager {
                     }
                 } catch { self.onMovie?(.failure(error)); return }
             }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
-            if let connection = self.movie.connection(with: .video), connection.isVideoOrientationSupported {
-                connection.videoOrientation = self.interfaceOrientation
+            guard let video = self.movie.connection(with: .video), video.isEnabled, video.isActive else {
+                self.onMovie?(.failure(CameraFailure.unavailable))
+                return
             }
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+            if video.isVideoOrientationSupported { video.videoOrientation = self.interfaceOrientation }
             self.stopMovieWhenStarted = false
             let processor = MovieCaptureProcessor(started: { [weak self] in
                 guard let self else { return }
@@ -1437,6 +1481,7 @@ final class CaptureSessionManager {
                 self.queue.async {
                     self.movieProcessor = nil
                     self.snapshot.recording = false
+                    self.snapshot.audioRecording = false
                     self.publish()
                     self.onMovie?(result)
                 }
@@ -1456,7 +1501,7 @@ final class CaptureSessionManager {
 
     func setControls(_ value: CameraControls, changedOnly: Bool = false, completion: ((Bool) -> Void)? = nil) {
         queue.async {
-            guard !self.burstRunning, self.processor == nil, !self.dual.busy, !self.snapshot.dualEnabled,
+            guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.dual.busy, !self.snapshot.dualEnabled,
                   let device = self.input?.device else { completion?(false); return }
             let previous = self.controls
             do {
@@ -1474,7 +1519,15 @@ final class CaptureSessionManager {
         }
     }
 
-    private func applyControls(to device: AVCaptureDevice, automatic: Bool = false, changes: CameraControlChanges? = nil) throws {
+    // Caller holds the device configuration lock.
+    private func applyBias(_ value: Float, to device: AVCaptureDevice) {
+        let target = min(device.maxExposureTargetBias, max(device.minExposureTargetBias, value))
+        if device.exposureTargetBias != target { device.setExposureTargetBias(target) }
+    }
+
+    private func applyControls(to device: AVCaptureDevice, dualIndex: Int? = nil, changes: CameraControlChanges? = nil) throws {
+        if let dualIndex, !dualBias.indices.contains(dualIndex) { throw CameraFailure.input }
+        let automatic = dualIndex != nil
         let updateFocus = automatic || changes?.focus != false
         let updateExposure = automatic || changes?.exposure != false
         let updateWhiteBalance = automatic || changes?.whiteBalance != false
@@ -1495,6 +1548,7 @@ final class CaptureSessionManager {
             }
         }
         if updateExposure {
+            applyBias(dualIndex.map { dualBias[$0] } ?? singleBias, to: device)
             if controls.automaticExposure || automatic || !device.isExposureModeSupported(.custom) {
                 if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
             } else if device.isExposureModeSupported(.custom) {
@@ -1543,16 +1597,17 @@ final class CaptureSessionManager {
             if process.thermalState != .nominal || devices.contains(where: { $0.systemPressureState.level != .nominal }) {
                 self.normalPreviewAfter = now + 20
             }
-            if self.snapshot.dualEnabled && !self.dual.busy {
+            if self.snapshot.dualEnabled && !self.dual.busy && !self.burstRunning {
                 self.dual.updatePreviewRate(conservePower: now < self.normalPreviewAfter || process.isLowPowerModeEnabled)
             }
-            if self.snapshot.cooling && (self.snapshot.analysisMode != "Off" || self.snapshot.eyeFocusEnabled) {
+            if self.snapshot.cooling && !self.burstRunning && self.processor == nil && self.movieProcessor == nil &&
+                (self.snapshot.analysisMode != "Off" || self.snapshot.eyeFocusEnabled) {
                 self.disableAnalysis()
                 self.disableEyeFocus()
                 self.publish()
-                self.onWarning?("Camera is warm · optional guides and eye tracking paused.")
+                self.onWarning?("Camera is warm. Guides and eye tracking were turned off.")
             }
-            if self.snapshot.dualEnabled, !self.dual.busy,
+            if self.snapshot.dualEnabled, !self.dual.busy, !self.burstRunning,
                self.snapshot.cooling || self.dual.inputs.contains(where: { [.serious, .critical, .shutdown].contains($0.device.systemPressureState.level) }) {
                 self.setDualEnabled(false, reason: "Dual Shot paused to cool the camera. Single-camera Photo is ready.")
             }
@@ -1687,10 +1742,7 @@ final class CaptureSessionManager {
                   self.processor == nil, self.session.isRunning else { completion(.failure(CameraFailure.unavailable)); return }
             self.sequenceOrientation = self.interfaceOrientation
             self.burstRunning = true
-            let flash = self.controls.flash
-            self.controls.flash = .off
             self.captureBurstFrame(photos: [], remaining: 3) { result in
-                self.controls.flash = flash
                 self.burstRunning = false
                 completion(result)
             }

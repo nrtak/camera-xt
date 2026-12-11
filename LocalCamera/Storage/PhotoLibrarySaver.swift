@@ -107,15 +107,27 @@ actor CaptureStore {
                 record.saveAttempted = true
             }
         }
+        let pending = name == "pending.plist" && !record.saved
+        if pending {
+            // A pending journal must identify exactly one recoverable media type.
+            guard record.isVideo == record.photos.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            if let movie = record.videoName { _ = try videoFile(named: movie) }
+        }
         for index in record.photos.indices {
             if includingPhotos, let file = record.photos[index].fileName {
                 guard validPhotoName(file) else { throw CocoaError(.fileReadCorruptFile) }
                 record.photos[index].data = try Data(contentsOf: root.appendingPathComponent(file), options: .mappedIfSafe)
             } else if !includingPhotos { record.photos[index].data = Data() }
+            if pending && includingPhotos && record.photos[index].data.isEmpty {
+                throw CocoaError(.fileReadCorruptFile)
+            }
         }
         return record
     }
     func stage(_ photo: CapturedPhoto) throws {
+        guard !photo.data.isEmpty, photo.companions.allSatisfy({ !$0.data.isEmpty }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         try prepare()
         let id = UUID().uuidString
         var photos = ([photo] + photo.companions).enumerated().map { Photo($0.element, index: $0.offset) }
@@ -136,7 +148,7 @@ actor CaptureStore {
         cleanupCaptureFiles()
     }
     func stageVideo(_ source: URL) throws -> URL {
-        guard FileManager.default.fileExists(atPath: source.path) else { throw CocoaError(.fileReadNoSuchFile) }
+        try validateMovie(source)
         try prepare()
         let previous = try load("pending.plist", includingPhotos: false)
         if let name = previous?.videoName {
@@ -161,6 +173,13 @@ actor CaptureStore {
         cleanupCaptureFiles()
         return destination
     }
+    private func validateMovie(_ url: URL) throws {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.int64Value > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+    }
     private func videoFile(named name: String) throws -> URL {
         guard name == "pending.mov" || isManagedMovie(name) else { throw CocoaError(.fileReadCorruptFile) }
         return root.appendingPathComponent(name)
@@ -172,7 +191,7 @@ actor CaptureStore {
     func videoURL() throws -> URL {
         guard let name = try load("pending.plist", includingPhotos: false)?.videoName else { throw CocoaError(.fileReadNoSuchFile) }
         let url = try videoFile(named: name)
-        guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileReadNoSuchFile) }
+        try validateMovie(url)
         return url
     }
     func finish(thumbnail: Data?) throws -> Record? {
