@@ -44,6 +44,9 @@ struct SavedCameraSetup: Codable, Equatable {
     var video: Bool
     var dual: Bool
     var dualMode: String
+    var restoredDualMode: DualShotMode {
+        style == "Night" ? .detail : DualShotMode(rawValue: dualMode) ?? .detail
+    }
     var style: String
     var controls: CameraControls
     var bias: Float
@@ -125,6 +128,17 @@ final class PhotoRescueModel: ObservableObject {
 }
 
 enum CaptureMode: String, CaseIterable { case photo = "Photo", video = "Video" }
+enum CameraArrangement: String, CaseIterable {
+    case single = "Single", dual = "Dual", selfie = "Selfie"
+    var symbol: String {
+        switch self {
+        case .single: return "rectangle"
+        case .dual: return "rectangle.on.rectangle"
+        case .selfie: return "person.crop.rectangle"
+        }
+    }
+}
+
 enum QuickCaptureTool: Equatable { case action, night, dual, depth, eye, burst, automatic }
 enum CaptureActivity: String { case preparing = "Preparing", taking = "Taking photos", processing = "Processing", saving = "Saving" }
 
@@ -234,7 +248,7 @@ final class CameraViewModel: ObservableObject {
             videoStabilization = VideoStabilizationSetting.restored(saved.videoStabilization, legacyEnabled: saved.stabilization)
             if saved.dual && camera.dualAvailable {
                 configuring = true
-                engine.setDualEnabled(true, mode: .detail)
+                engine.setDualEnabled(true, mode: saved.restoredDualMode)
                 return
             } else if saved.video {
                 configuring = true
@@ -306,13 +320,26 @@ final class CameraViewModel: ObservableObject {
     let guides = ViewfinderGuideState()
     @Published var exposurePointOnly = false
     @Published var dualBrightness: [Float] = [0, 0]
-    private let store = CaptureStore()
+    private let store: CaptureStore
     private var recoveryReadFailed = false
     @Published private(set) var recoveryActionRunning = false
-    var canUseRecovery: Bool { !busy && !restoring && !recoveryActionRunning }
+    var canUseRecovery: Bool {
+        !busy && !restoring && !recoveryActionRunning && !reviewingBurst &&
+            (recoveryReadFailed || panoramaRecovery != nil || pendingPhoto != nil || pendingVideo != nil)
+    }
     private var launchTime = Date()
     private var storageTask: Task<Void, Never>?
-    @Published private(set) var pendingPhoto: CapturedPhoto?
+    // A changed selection, crop, or composite needs its own recovery checkpoint.
+    private var pendingPhotoIsStaged = false
+    @Published private(set) var pendingPhoto: CapturedPhoto? {
+        didSet { pendingPhotoIsStaged = false }
+    }
+
+    private func stagePendingPhotoIfNeeded() async throws {
+        guard !pendingPhotoIsStaged, let photo = pendingPhoto else { return }
+        try await store.stage(photo)
+        pendingPhotoIsStaged = true
+    }
     @Published private(set) var lastSavedThumbnail: UIImage?
     @Published private(set) var lastSavedPhotoCount = 0
     private var messageTask: Task<Void, Never>?
@@ -521,6 +548,7 @@ final class CameraViewModel: ObservableObject {
                     self.countdown -= 1
                 }
                 self.busy = false
+                self.timerTask = nil
                 if self.active { self.capture() }
             }
         } else { capture() }
@@ -662,7 +690,7 @@ final class CameraViewModel: ObservableObject {
 
     func resetControls() {
         photoAspect = .full
-        resetCameraAdjustments()
+        resetTemporarySettings()
     }
     private func resetCameraAdjustments() {
         clearModeAdvice()
@@ -791,11 +819,11 @@ final class CameraViewModel: ObservableObject {
 
     func enteredBackground() { saveSetup(); nightWork?.cancel(); panoramaWake?.yield(()); longExposureDelay?.cancel() }
 
-    @Published var lensWarnings: Set<Int> = []
 
-    init(saver: PhotoSaving = PhotoLibrarySaver()) {
-        CameraLaunchPreferences.prepareOnce()
+    init(saver: PhotoSaving = PhotoLibrarySaver(), store: CaptureStore = CaptureStore()) {
+        self.store = store
         self.saver = saver
+        CameraLaunchPreferences.prepareOnce()
         haptics = UserDefaults.standard.bool(forKey: "camera.haptics")
         if let data = UserDefaults.standard.data(forKey: CameraLaunchPreferences.setupKey) {
             launchSetup = try? JSONDecoder().decode(SavedCameraSetup.self, from: data)
@@ -811,13 +839,6 @@ final class CameraViewModel: ObservableObject {
             }
         }
         engine.onWarning = { [weak self] warning in Task { @MainActor [weak self] in self?.message = warning } }
-        engine.onLensWarning = { [weak self] index, warning in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if warning && self.active { self.lensWarnings.insert(index) }
-                else { self.lensWarnings.remove(index) }
-            }
-        }
         engine.onAnalysis = { [weak self] image, bins in
             Task { @MainActor [weak self] in
                 guard let self, self.active else { return }
@@ -976,7 +997,8 @@ final class CameraViewModel: ObservableObject {
             timerTask?.cancel(); timerTask = nil; countdown = 0; busy = false
         }
         permission = AVCaptureDevice.authorizationStatus(for: .video)
-        if active && permission == .authorized && !editingPhoto && !(nightWork != nil && captureActivity == .processing) {
+        let processingFrames = captureActivity == .processing && (nightWork != nil || (burstEnabled && busy))
+        if active && permission == .authorized && !editingPhoto && !reviewingBurst && !processingFrames {
             engine.start()
             if controlsNeedApply && canConfigure { applyControls(preserveStyle: true) }
         } else { engine.stop() }
@@ -1019,14 +1041,39 @@ final class CameraViewModel: ObservableObject {
         engine.select(lens.id, zoom: zoom)
     }
 
-    func flip() {
-        guard canSwitch, let selected = selectedLens else { return }
-        if !selected.isFront { lastRearLensID = selected.id }
-        let candidates = camera.lenses.filter { $0.isFront != selected.isFront }
-        // Return to the rear lens the user was using before switching to the front.
-        guard let next = candidates.first(where: { $0.id == lastRearLensID })
-                ?? candidates.first else { return }
-        select(next)
+    var cameraArrangement: CameraArrangement {
+        if camera.dualEnabled { return .dual }
+        return selectedLens?.isFront == true ? .selfie : .single
+    }
+
+    func supportsArrangement(_ choice: CameraArrangement) -> Bool {
+        switch choice {
+        case .dual: return camera.dualAvailable
+        case .single, .selfie: return camera.lenses.contains { $0.isFront == (choice == .selfie) }
+        }
+    }
+
+    private var rearArrangementBeforeSelfie: CameraArrangement = .single
+
+    var flipDestination: CameraArrangement {
+        if cameraArrangement != .selfie { return .selfie }
+        return supportsArrangement(rearArrangementBeforeSelfie) ? rearArrangementBeforeSelfie : .single
+    }
+
+    func chooseArrangement(_ choice: CameraArrangement) {
+        guard mode == .photo, canConfigure, camera.running, supportsArrangement(choice), choice != cameraArrangement else { return }
+        if choice == .selfie { rearArrangementBeforeSelfie = cameraArrangement }
+        if !camera.dualEnabled, let selectedLens, !selectedLens.isFront { lastRearLensID = selectedLens.id }
+        if choice == .dual { setDualEnabled(true); return }
+        let candidates = camera.lenses.filter { $0.isFront == (choice == .selfie) }
+        guard let target = candidates.first(where: { $0.id == lastRearLensID })
+                ?? candidates.first(where: { $0.name == "Wide" }) ?? candidates.first else { return }
+        if camera.dualEnabled {
+            configuring = true
+            engine.setDualEnabled(false, singleLensID: target.id)
+        } else {
+            select(target)
+        }
     }
 
     func capture() {
@@ -1051,25 +1098,26 @@ final class CameraViewModel: ObservableObject {
                             self.busy = false; self.message = "No burst photos were returned. Try again."; return
                         }
                         self.captureActivity = .processing
+                        self.engine.stop()
                         recovery.companions = Array(photos.dropFirst())
                         recovery.warning = "Recovered burst: saving keeps every frame."
                         do { try await self.store.stage(recovery); self.recoveryProtected = true }
                         catch { self.recoveryProtected = false }
                         PhotoRanker.recommend(photos) { index in
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.burstPhotos = photos
-                            var previews: [UIImage] = []
-                            for photo in photos {
-                                previews.append(await CapturePreviewDecoder.image(photo.data, maxSize: 1200, aspect: photo.aspectRatio) ?? UIImage())
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                self.burstPhotos = photos
+                                var previews: [UIImage] = []
+                                for photo in photos {
+                                    previews.append(await CapturePreviewDecoder.image(photo.data, maxSize: 1200, aspect: photo.aspectRatio) ?? UIImage())
+                                }
+                                self.burstPreviews = previews
+                                self.selectedBurstIndex = max(0, index)
+                                self.recommendedBurstIndex = index
+                                self.busy = false
+                                self.message = self.recoveryProtected ? "Choose your favorite" : "Keep Pixda open: these frames could not be protected on disk. Free storage, then save."
+                                self.reviewingBurst = true
                             }
-                            self.burstPreviews = previews
-                            self.selectedBurstIndex = max(0, index)
-                            self.recommendedBurstIndex = index
-                            self.busy = false
-                            self.message = self.recoveryProtected ? "Choose your favorite" : "Keep Pixda open: these frames could not be protected on disk. Free storage, then save."
-                            self.reviewingBurst = true
-                        }
                         }
                     }
                 }
@@ -1239,7 +1287,7 @@ final class CameraViewModel: ObservableObject {
                     }
                     if original == nil {
                         original = photo; self.pendingPhoto = photo
-                        try await self.store.stage(photo); self.recoveryProtected = true
+                        try await self.stagePendingPhotoIfNeeded(); self.recoveryProtected = true
                     }
                     guard self.active, !token.cancelled else { throw CancellationError() }
                     let parts = [photo] + photo.companions
@@ -1293,7 +1341,7 @@ final class CameraViewModel: ObservableObject {
                 var result = try await PanoramaStitcher.process(files: files, labels: labels, direction: direction, cancellation: token)
                 if let stopNotice { result.warning = [result.warning, stopNotice].compactMap { $0 }.joined(separator: " ") }
                 self.pendingPhoto = result
-                try await self.store.stage(result)
+                try await self.stagePendingPhotoIfNeeded()
                 if var journal = self.panoramaRecovery {
                     journal.readyToSave = true
                     try await PanoramaFileStore.checkpoint(journal)
@@ -1364,7 +1412,7 @@ final class CameraViewModel: ObservableObject {
                     if reference == nil {
                         var original = photo.framed(aspect: self.captureAspect); original.lensLabel = "\(photo.lensLabel ?? "Camera") · Reference"
                         reference = original; self.pendingPhoto = original
-                        try await self.store.stage(original); self.recoveryProtected = true
+                        try await self.stagePendingPhotoIfNeeded(); self.recoveryProtected = true
                     }
                     guard self.active, !work.cancelled else { throw CancellationError() }
                     guard bytes + photo.data.count <= LongExposureLimits.diskBytes else { break }
@@ -1425,7 +1473,7 @@ final class CameraViewModel: ObservableObject {
                     protected.warning = "Night reference original(s) recovered."
                     self.pendingPhoto = protected
                     do {
-                        try await self.store.stage(protected)
+                        try await self.stagePendingPhotoIfNeeded()
                         self.recoveryProtected = true
                     } catch {
                         self.busy = false
@@ -1449,7 +1497,7 @@ final class CameraViewModel: ObservableObject {
     }
 
     func saveBurst(all: Bool) async {
-        guard !busy, burstPhotos.indices.contains(selectedBurstIndex) else { return }
+        guard reviewingBurst, !busy, burstPhotos.indices.contains(selectedBurstIndex) else { return }
         var photo = burstPhotos[selectedBurstIndex]
         if all {
             photo.companions = burstPhotos.enumerated().filter { $0.offset != selectedBurstIndex }.map(\.element)
@@ -1511,7 +1559,7 @@ final class CameraViewModel: ObservableObject {
                     labels: journal.labels, direction: PanoramaDirection(rawValue: journal.direction) ?? .right, cancellation: work)
                 if let notice = journal.stopNotice { photo.warning = [photo.warning, notice].compactMap { $0 }.joined(separator: " ") }
                 pendingPhoto = photo
-                try await store.stage(photo)
+                try await stagePendingPhotoIfNeeded()
                 var updated = journal; updated.readyToSave = true
                 try await PanoramaFileStore.checkpoint(updated)
                 panoramaRecovery = updated
@@ -1534,7 +1582,7 @@ final class CameraViewModel: ObservableObject {
                 let protected = try await store.stageVideo(video)
                 pendingVideo = protected
                 if video != protected { try? FileManager.default.removeItem(at: video) }
-            } else if let photo = pendingPhoto { try await store.stage(photo) }
+            } else { try await stagePendingPhotoIfNeeded() }
             recoveryProtected = true
         } catch {
             recoveryProtected = false
@@ -1555,8 +1603,9 @@ final class CameraViewModel: ObservableObject {
             } else if let photo = pendingPhoto {
                 let rendered = try await PhotoAspectRenderer.render(photo)
                 if rendered.data != photo.data || zip(rendered.companions, photo.companions).contains(where: { $0.0.data != $0.1.data }) {
-                    pendingPhoto = rendered
                     try await store.stage(rendered)
+                    pendingPhoto = rendered
+                    pendingPhotoIsStaged = true
                 }
                 thumbnail = await CapturePreviewDecoder.thumbnail(rendered.data)
                 try await store.beginSave()
@@ -1625,6 +1674,7 @@ final class CameraViewModel: ObservableObject {
                 else {
                     saveNeedsConfirmation = record.saveAttempted == true || record.captureID == nil
                     pendingPhoto = record.captured
+                    pendingPhotoIsStaged = pendingPhoto != nil
                     if record.isVideo { pendingVideo = try await store.videoURL() }
                     recoveryProtected = true
                     message = saveNeedsConfirmation ? "This capture may already be in Photos. Check before saving another copy." : "Recovered an unfinished capture. Retry to save it."
@@ -1646,7 +1696,7 @@ final class CameraViewModel: ObservableObject {
             lastSavedThumbnail = nil; lastSavedPhotoCount = 0
             return
         }
-        let data = record.thumbnail ?? record.photos.first?.data
+        let data = record.thumbnail
         let image = if let data { await CapturePreviewDecoder.image(data, maxSize: 256) } else { nil as UIImage? }
         guard recent?.date == record.date else { return }
         lastSavedThumbnail = image
@@ -1671,7 +1721,7 @@ final class CameraViewModel: ObservableObject {
     }
 
     func discard() {
-        guard canUseRecovery else { return }
+        guard canUseRecovery || (reviewingBurst && !busy) else { return }
         busy = true
         Task {
             do {
@@ -1679,6 +1729,10 @@ final class CameraViewModel: ObservableObject {
                 panoramaRecovery = nil
                 try await store.discard()
                 pendingPhoto = nil; burstPhotos = []; burstPreviews = []; reviewingBurst = false
+                if let video = pendingVideo, video.deletingLastPathComponent().standardizedFileURL.path == FileManager.default.temporaryDirectory.standardizedFileURL.path,
+                   FileManager.default.fileExists(atPath: video.path) {
+                    try FileManager.default.removeItem(at: video)
+                }
                 pendingVideo = nil; recoveryProtected = false; recoveryReadFailed = false
                 saveNeedsConfirmation = false
                 message = "Unsaved capture discarded."

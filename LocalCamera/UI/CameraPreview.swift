@@ -257,15 +257,18 @@ enum PreviewGeometry {
         return isValid(alternate) && alternate.height + 0.5 >= height && !alternate.intersects(obscured) ? alternate : .zero
     }
 
-    static func pictureInPictureFrame(bounds: CGRect, corner: Int, topInset: CGFloat, bottomInset: CGFloat) -> CGRect {
-        guard isValid(bounds), topInset.isFinite, bottomInset.isFinite, corner >= 0, corner < 4 else { return .zero }
-        let top = min(bounds.maxY, bounds.minY + max(8, topInset))
-        let bottom = max(top, bounds.maxY - max(8, bottomInset))
-        let width = min(bounds.width * 0.38, max(0, bounds.width - 16))
-        let height = min(bounds.height * 0.32, bottom - top)
-        guard width > 0, height > 0 else { return .zero }
-        return CGRect(x: corner % 2 == 0 ? bounds.minX + 8 : bounds.maxX - width - 8,
-                      y: corner < 2 ? top : bottom - height, width: width, height: height)
+    /// Position is a fraction of the remaining travel, so it survives rotations and lens swaps.
+    static func companionFrame(in area: CGRect, aspect: CGFloat, scale: CGFloat,
+                               position: CGPoint, translation: CGSize = .zero) -> CGRect {
+        guard isValid(area), aspect.isFinite, aspect > 0, scale.isFinite,
+              position.x.isFinite, position.y.isFinite,
+              translation.width.isFinite, translation.height.isFinite else { return .zero }
+        let width = min(area.width, area.height * aspect, max(96, area.width * min(0.62, max(0.30, scale))))
+        let height = width / aspect
+        let travelX = max(0, area.width - width), travelY = max(0, area.height - height)
+        let x = min(travelX, max(0, position.x * travelX + translation.width))
+        let y = min(travelY, max(0, position.y * travelY + translation.height))
+        return CGRect(x: area.minX + x, y: area.minY + y, width: width, height: height)
     }
 
     /// Keep the main camera's rail clear of the inset camera, in either right corner.

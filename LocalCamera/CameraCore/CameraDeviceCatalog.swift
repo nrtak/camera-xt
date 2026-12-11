@@ -53,6 +53,7 @@ struct ZoomShortcut: Identifiable {
     let lens: CameraLens
     let multiplier: Double
     var value: Double { (lens.zoomFactor ?? 1) * multiplier }
+    func matches(_ displayedZoom: Double) -> Bool { abs(displayedZoom - value) < 0.005 }
     var id: String { "\(lens.id)-\(multiplier)" }
 }
 

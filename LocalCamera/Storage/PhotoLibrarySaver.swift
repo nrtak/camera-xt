@@ -133,26 +133,45 @@ actor CaptureStore {
             for url in written { try? FileManager.default.removeItem(at: url) }
             throw error
         }
-        cleanupPhotoFiles()
+        cleanupCaptureFiles()
     }
     func stageVideo(_ source: URL) throws -> URL {
         guard FileManager.default.fileExists(atPath: source.path) else { throw CocoaError(.fileReadNoSuchFile) }
         try prepare()
-        let destination = root.appendingPathComponent("pending.mov")
-        if source.standardizedFileURL != destination.standardizedFileURL {
-            // Commit the movie before the journal; an interrupted copy never replaces the source.
-            let temporary = root.appendingPathComponent("copy.mov")
-            try? FileManager.default.removeItem(at: temporary)
-            try FileManager.default.copyItem(at: source, to: temporary)
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: temporary, to: destination)
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+        let previous = try load("pending.plist", includingPhotos: false)
+        if let name = previous?.videoName {
+            let existing = try videoFile(named: name)
+            if existing.standardizedFileURL == source.standardizedFileURL { return existing }
         }
-        try write(Record(captureID: UUID().uuidString, photos: [], videoName: "pending.mov"), name: "pending.plist")
+
+        let id = UUID().uuidString
+        let name = "capture-" + id + ".mov"
+        let destination = root.appendingPathComponent(name)
+        let files = FileManager.default
+        do {
+            // Keep the source until the journal commits. A hard link uses no extra movie-sized allocation.
+            do { try files.linkItem(at: source, to: destination) }
+            catch { try files.copyItem(at: source, to: destination) }
+            try files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            try write(Record(captureID: id, photos: [], videoName: name), name: "pending.plist")
+        } catch {
+            try? files.removeItem(at: destination)
+            throw error
+        }
+        cleanupCaptureFiles()
         return destination
     }
+    private func videoFile(named name: String) throws -> URL {
+        guard name == "pending.mov" || isManagedMovie(name) else { throw CocoaError(.fileReadCorruptFile) }
+        return root.appendingPathComponent(name)
+    }
+    private func isManagedMovie(_ name: String) -> Bool {
+        guard name.hasPrefix("capture-"), name.hasSuffix(".mov") else { return false }
+        return UUID(uuidString: String(name.dropFirst(8).dropLast(4))) != nil
+    }
     func videoURL() throws -> URL {
-        let url = root.appendingPathComponent("pending.mov")
+        guard let name = try load("pending.plist", includingPhotos: false)?.videoName else { throw CocoaError(.fileReadNoSuchFile) }
+        let url = try videoFile(named: name)
         guard FileManager.default.fileExists(atPath: url.path) else { throw CocoaError(.fileReadNoSuchFile) }
         return url
     }
@@ -190,13 +209,15 @@ actor CaptureStore {
     private func validPhotoName(_ name: String) -> Bool {
         name.hasSuffix(".photo") && !name.contains("/") && !name.contains("\\") && !name.contains("..")
     }
-    private func cleanupPhotoFiles() {
-        // Never delete images if either journal cannot be read.
+    private func cleanupCaptureFiles() {
+        // Preserve files if either journal is unreadable. Recent videos retain only their thumbnail.
         do {
-            let records = try [load("pending.plist", includingPhotos: false), load("recent.plist", includingPhotos: false)].compactMap { $0 }
+            let pending = try load("pending.plist", includingPhotos: false)
+            let records = try [pending, load("recent.plist", includingPhotos: false)].compactMap { $0 }
             let keep = Set(records.flatMap { $0.photos.compactMap(\.fileName) })
             for url in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                where validPhotoName(url.lastPathComponent) && !keep.contains(url.lastPathComponent) {
+                where (validPhotoName(url.lastPathComponent) && !keep.contains(url.lastPathComponent)) ||
+                      (isManagedMovie(url.lastPathComponent) && url.lastPathComponent != pending?.videoName) {
                 try? FileManager.default.removeItem(at: url)
             }
         } catch { }
@@ -206,12 +227,12 @@ actor CaptureStore {
             let url = root.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
         }
-        cleanupPhotoFiles()
+        cleanupCaptureFiles()
     }
     func clearRecent() throws {
         let url = root.appendingPathComponent("recent.plist")
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        cleanupPhotoFiles()
+        cleanupCaptureFiles()
     }
     func availableBytes() -> Int64? {
         try? root.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage

@@ -206,6 +206,8 @@ enum ShutterOptions {
 enum VideoStabilizationSetting: String, CaseIterable, Codable {
     case off = "Off", automatic = "Auto", smooth = "Smooth"
 
+    var displayName: String { self == .smooth ? "High" : rawValue }
+
     var next: VideoStabilizationSetting {
         switch self {
         case .off: return .automatic
@@ -261,8 +263,8 @@ enum CameraStabilizationPolicy {
         if mode == .off { return "Off" }
         if mode == .standard { return "Standard" }
         if mode == .previewOptimized { return "Preview smoothing" }
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced { return "Smooth · enhanced" }
-        if mode == .cinematicExtended || mode == .cinematic { return "Smooth" }
+        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced { return "High · enhanced" }
+        if mode == .cinematicExtended || mode == .cinematic { return "High" }
         return "Stabilized"
     }
 }
@@ -362,37 +364,8 @@ final class CaptureSessionManager {
     private var previewHealth = PreviewHealth()
     private var previewFailureReported = false
     var onAnalysis: ((UIImage?, [Double]) -> Void)?
-    var onLensWarning: ((Int, Bool) -> Void)?
-    private var lensWarningsEnabled = true
-    private var lensWarningsSuspended = false
-    private let lensMonitor = LensObstructionMonitor()
+    private var normalPreviewAfter: TimeInterval = 0
 
-    func setLensWarningsEnabled(_ enabled: Bool) {
-        queue.async {
-            self.lensWarningsEnabled = enabled
-            if !enabled { self.lensMonitor.pause() }
-        }
-    }
-
-    private func updateLensMonitor() {
-        guard processor == nil, !dual.busy, !burstRunning, movieProcessor == nil else {
-            lensMonitor.pause(); return
-        }
-        guard wantsRunning, activeSession.isRunning, !activeSession.isInterrupted,
-              lensWarningsEnabled, !lensWarningsSuspended, !snapshot.cooling,
-              !ProcessInfo.processInfo.isLowPowerModeEnabled,
-              snapshot.analysisMode == "Off", !snapshot.eyeFocusEnabled else {
-            lensMonitor.stop(); return
-        }
-        // Never reconfigure outputs while a capture or recording is in progress.
-        let sources = snapshot.dualEnabled ? dual.inputs : [input].compactMap { $0 }
-        guard !sources.contains(where: { [.serious, .critical, .shutdown].contains($0.device.systemPressureState.level) }) else {
-            lensMonitor.stop(); return
-        }
-        lensMonitor.update(session: activeSession, inputs: sources) { [weak self] index, warning in
-            self?.onLensWarning?(index, warning)
-        }
-    }
     private let analysisOutput = AVCaptureVideoDataOutput()
     private var analyzer: ViewfinderAnalyzer?
     private var analysisPausedForSmoothing = false
@@ -412,8 +385,6 @@ final class CaptureSessionManager {
                 guard let self else { return }
                 CameraDiagnostics.shared.record(.memoryWarning)
                 self.pendingMemoryCleanup = true
-                self.lensWarningsSuspended = true
-                self.lensMonitor.pause()
                 // Stop optional frame work without reconfiguring an in-flight capture.
                 self.analysisOutput.setSampleBufferDelegate(nil, queue: nil)
                 self.eyeOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -475,7 +446,6 @@ final class CaptureSessionManager {
             if !self.wantsRunning { self.previewHealth = PreviewHealth(); self.previewFailureReported = false }
             if !self.wantsRunning { CameraDiagnostics.shared.record(.sessionStart) }
             self.wantsRunning = true
-            self.lensWarningsSuspended = false
             do {
                 if self.input == nil { try self.configure() }
                 else if !self.snapshot.dualEnabled { try self.restoreSingleCamera() }
@@ -494,7 +464,6 @@ final class CaptureSessionManager {
         queue.async {
             CameraDiagnostics.shared.record(.sessionStop)
             self.wantsRunning = false
-            self.lensMonitor.pause()
             self.recoveryPending = false
             self.analysisOutput.setSampleBufferDelegate(nil, queue: nil)
             self.eyeOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -737,7 +706,6 @@ final class CaptureSessionManager {
 
     func capture(speed: Bool = false, night: Bool = false, panorama: Bool = false, completion: @escaping (Result<CapturedPhoto, Error>) -> Void) {
         queue.async {
-            self.lensMonitor.pause()
             let orientation = self.burstRunning ? self.sequenceOrientation : self.interfaceOrientation
             if self.snapshot.dualEnabled {
                 self.dual.setOrientation(orientation)
@@ -981,7 +949,6 @@ final class CaptureSessionManager {
 
     private func disconnectPreviews() {
         previewStabilizationObservations.removeAll()
-        lensMonitor.stop()
         for layer in [preview, secondaryPreview].compactMap({ $0 }) {
             if let connection = layer.connection { layer.session?.removeConnection(connection) }
             layer.session = nil
@@ -1145,7 +1112,7 @@ final class CaptureSessionManager {
     }
 
     func setDualEnabled(_ enabled: Bool, reason: String? = nil, mode: DualShotMode? = nil,
-                        resumeSingleCamera: Bool = true) {
+                        resumeSingleCamera: Bool = true, singleLensID: String? = nil) {
         queue.async {
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode, !self.dual.busy, enabled != self.snapshot.dualEnabled || (enabled && mode != nil && mode != self.snapshot.dualMode) else { return }
             self.recoveryPending = false
@@ -1156,12 +1123,13 @@ final class CaptureSessionManager {
             self.disableEyeFocus()
             self.activeSession.stopRunning()
             self.disconnectPreviews()
+            let previousSingleInput = self.input
             do {
                 if enabled {
                     self.suspendSingleCamera()
                     self.dual.reset()
                     let selectedMode = mode ?? self.snapshot.dualMode
-                    try self.dual.configure(mode: selectedMode)
+                    try self.dual.configure(mode: selectedMode, lenses: self.snapshot.lenses)
                     self.snapshot.dualMode = selectedMode
                     self.snapshot.dualEnabled = true
                     self.snapshot.selectedID = self.dual.inputs.first?.device.uniqueID
@@ -1170,7 +1138,10 @@ final class CaptureSessionManager {
                 } else {
                     self.dual.reset()
                     self.snapshot.dualEnabled = false
-                    self.snapshot.dualMode = .fast
+                    if let singleLensID, singleLensID != self.input?.device.uniqueID {
+                        guard let device = self.devices.first(where: { $0.uniqueID == singleLensID }) else { throw CameraFailure.input }
+                        self.input = try AVCaptureDeviceInput(device: device)
+                    }
                     self.snapshot.selectedID = self.input?.device.uniqueID
                     try self.restoreSingleCamera()
                 }
@@ -1190,6 +1161,10 @@ final class CaptureSessionManager {
                 self.dual.reset()
                 self.snapshot.dualEnabled = false
                 self.snapshot.dualMode = .fast
+                if self.input !== previousSingleInput {
+                    self.suspendSingleCamera()
+                    self.input = previousSingleInput
+                }
                 self.snapshot.selectedID = self.input?.device.uniqueID
                 do {
                     try self.restoreSingleCamera()
@@ -1363,7 +1338,6 @@ final class CaptureSessionManager {
             self.disableAnalysis()
             self.disableEyeFocus()
             self.session.stopRunning()
-            self.lensMonitor.stop()
             self.session.beginConfiguration()
             var failure: Error?
             do {
@@ -1469,7 +1443,6 @@ final class CaptureSessionManager {
             }
             self.movieProcessor = processor
             self.movie.minFreeDiskSpaceLimit = 100 * 1024 * 1024
-            self.lensMonitor.pause()
             self.movie.startRecording(to: url, recordingDelegate: processor)
         }
     }
@@ -1565,7 +1538,14 @@ final class CaptureSessionManager {
             }
             self.finishMemoryCleanupIfIdle()
             self.updateMeter()
-            self.updateLensMonitor()
+            let devices = self.snapshot.dualEnabled ? self.dual.inputs.map(\.device) : [self.input?.device].compactMap { $0 }
+            let process = ProcessInfo.processInfo
+            if process.thermalState != .nominal || devices.contains(where: { $0.systemPressureState.level != .nominal }) {
+                self.normalPreviewAfter = now + 20
+            }
+            if self.snapshot.dualEnabled && !self.dual.busy {
+                self.dual.updatePreviewRate(conservePower: now < self.normalPreviewAfter || process.isLowPowerModeEnabled)
+            }
             if self.snapshot.cooling && (self.snapshot.analysisMode != "Off" || self.snapshot.eyeFocusEnabled) {
                 self.disableAnalysis()
                 self.disableEyeFocus()
@@ -1597,10 +1577,13 @@ final class CaptureSessionManager {
         snapshot.focusLocked = snapshot.focusStates.contains("Focus locked")
         guard let device = snapshot.dualEnabled ? dual.inputs.first?.device : input?.device else { return }
         let seconds = CMTimeGetSeconds(device.exposureDuration)
-        let shutter = seconds > 0 && seconds < 1 ? "1/\(Int((1 / seconds).rounded()))" : String(format: "%.1f s", seconds)
-        snapshot.exposureLabel = "\(shutter) · ISO \(Int(device.iso.rounded()))"
-        snapshot.currentISO = device.iso
-        snapshot.currentShutter = seconds
+        let iso = device.iso
+        let validExposure = seconds.isFinite && seconds > 0 && (1 / seconds).isFinite
+        let validISO = iso.isFinite && iso > 0
+        let shutter = validExposure ? (seconds < 1 ? String(format: "1/%.0f", 1 / seconds) : String(format: "%.1f s", seconds)) : "—"
+        snapshot.exposureLabel = shutter + " · ISO " + (validISO ? String(format: "%.0f", Double(iso)) : "—")
+        snapshot.currentISO = validISO ? iso : 0
+        snapshot.currentShutter = validExposure ? seconds : 0
         snapshot.minimumShutter = CMTimeGetSeconds(device.activeFormat.minExposureDuration)
         snapshot.maximumShutter = CMTimeGetSeconds(device.activeFormat.maxExposureDuration)
         if snapshot.videoMode {
@@ -1850,10 +1833,15 @@ private final class DualPhotoCamera {
     }
     static var isSupported: Bool { pair != nil }
 
-    func configure(mode: DualShotMode) throws {
+    private var baseZooms = [Double]()
+
+    func configure(mode: DualShotMode, lenses: [CameraLens]) throws {
         self.mode = mode
         guard inputs.isEmpty else { return }
         guard let pair = Self.pair else { throw Failure.unsupported }
+        baseZooms = pair.map { device in
+            lenses.first { $0.id == device.uniqueID }?.zoomFactor ?? (device.deviceType == .builtInUltraWideCamera ? 0.5 : 1)
+        }
         session.beginConfiguration()
         defer { session.commitConfiguration() }
         var labels: [String] = []
@@ -1903,6 +1891,31 @@ private final class DualPhotoCamera {
             labels.append(String(format: "%.1f MP", Double(size.width) * Double(size.height) / 1_000_000))
         }
         resolution = labels.joined(separator: " + ")
+    }
+
+    /// Only the paired still-photo session owns these devices here. reset() restores their original timings.
+    func updatePreviewRate(conservePower: Bool) {
+        for input in inputs {
+            let device = input.device
+            let fps: Int32 = conservePower && device.activeFormat.videoSupportedFrameRateRanges.contains {
+                $0.minFrameRate <= 24 && $0.maxFrameRate >= 24
+            } ? 24 : 30
+            let duration = CMTime(value: 1, timescale: fps)
+            guard CMTimeCompare(device.activeVideoMinFrameDuration, duration) != 0 ||
+                    CMTimeCompare(device.activeVideoMaxFrameDuration, duration) != 0 else { continue }
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                // Widen the valid interval before moving the other bound.
+                if CMTimeCompare(duration, device.activeVideoMaxFrameDuration) > 0 {
+                    device.activeVideoMaxFrameDuration = duration
+                    device.activeVideoMinFrameDuration = duration
+                } else {
+                    device.activeVideoMinFrameDuration = duration
+                    device.activeVideoMaxFrameDuration = duration
+                }
+            } catch { continue }
+        }
     }
 
     func reset() {
@@ -2027,9 +2040,8 @@ private final class DualPhotoCamera {
         let successful = (0..<2).compactMap { index -> (Int, CapturedPhoto)? in
             guard var photo = try? results[index]?.get() else { return nil }
             let device = inputs[index].device
-            let base = CameraDeviceCatalog.lens(for: device).zoomFactor ?? (index == 0 ? 1 : 0.5)
             photo.lensLabel = CaptureLensLabel.make(name: index == 0 ? "Main" : "Ultra Wide",
-                                                   base: base, factor: Double(device.videoZoomFactor))
+                                                   base: baseZooms[index], factor: Double(device.videoZoomFactor))
             return (index, photo)
         }
         let failure = results.values.compactMap { result -> Error? in
@@ -2159,196 +2171,5 @@ enum CameraFocusStatus {
         if !automaticAvailable { return "Fixed focus" }
         if adjusting { return "Focusing…" }
         return locked ? "Focus locked" : "Auto focus"
-    }
-}
-
-/// Conservative edge-hand hint, not a promise that an uncovered lens is clear.
-struct LensWarningEvidence {
-    private(set) var warning = false
-    private var hits = 0
-    private var misses = 0
-    mutating func observe(_ candidate: Bool, requiredHits: Int = 2) -> Bool {
-        hits = candidate ? hits + 1 : 0
-        misses = candidate ? 0 : misses + 1
-        if hits >= max(2, requiredHits) { warning = true }
-        if misses >= 2 { warning = false }
-        return warning
-    }
-    static func edgeHand(_ points: [CGPoint]) -> Bool {
-        guard points.count >= 3, points.allSatisfy({ $0.x.isFinite && $0.y.isFinite && (0...1).contains($0.x) && (0...1).contains($0.y) }) else { return false }
-        let xs = points.map(\.x), ys = points.map(\.y)
-        guard let left = xs.min(), let right = xs.max(), let bottom = ys.min(), let top = ys.max() else { return false }
-        // Ignore small/distant hands and hands intentionally centered in a scene.
-        return max(right - left, top - bottom) >= 0.22 &&
-            (left < 0.08 || right > 0.92 || bottom < 0.08 || top > 0.92)
-    }
-}
-
-/// Session-queue ownership. Optional outputs never alter capture format or dimensions.
-private final class LensObstructionMonitor {
-    private weak var session: AVCaptureSession?
-    private var sourceIDs: [String] = []
-    private var outputs: [AVCaptureVideoDataOutput] = []
-    private var samplers: [LensObstructionSampler] = []
-    private var attempted = false
-    private let worker = DispatchQueue(label: "LocalCamera.lensWarning", qos: .utility)
-    private let context = CIContext(options: [.cacheIntermediates: false])
-
-    func pause() {
-        outputs.forEach { $0.setSampleBufferDelegate(nil, queue: nil) }
-        samplers.forEach { $0.cancel() }
-        samplers.removeAll()
-    }
-    func stop() {
-        pause()
-        if let session, !outputs.isEmpty {
-            session.beginConfiguration()
-            for output in outputs where session.outputs.contains(output) { session.removeOutput(output) }
-            session.commitConfiguration()
-        }
-        outputs.removeAll(); sourceIDs.removeAll(); session = nil; attempted = false
-    }
-    func update(session: AVCaptureSession, inputs: [AVCaptureDeviceInput], report: @escaping (Int, Bool) -> Void) {
-        let ids = inputs.map { $0.device.uniqueID }
-        if self.session !== session || sourceIDs != ids {
-            stop(); self.session = session; sourceIDs = ids
-        }
-        guard !inputs.isEmpty else { return }
-        if !attempted {
-            attempted = true
-            session.beginConfiguration()
-            for input in inputs {
-                let output = AVCaptureVideoDataOutput()
-                output.alwaysDiscardsLateVideoFrames = true
-                guard session.canAddOutput(output), let port = input.ports.first(where: { $0.mediaType == .video }) else { break }
-                session.addOutputWithNoConnections(output)
-                let connection = AVCaptureConnection(inputPorts: [port], output: output)
-                guard session.canAddConnection(connection) else { session.removeOutput(output); break }
-                session.addConnection(connection)
-                if connection.isVideoOrientationSupported { connection.videoOrientation = .portrait }
-                outputs.append(output)
-            }
-            // Optional hints must not push a paired-camera session over its budget.
-            let overBudget = (session as? AVCaptureMultiCamSession).map { $0.hardwareCost > 0.9 || $0.systemPressureCost > 0.9 } ?? false
-            if outputs.count != inputs.count || overBudget {
-                outputs.forEach { session.removeOutput($0) }; outputs.removeAll()
-            }
-            session.commitConfiguration()
-        }
-        guard samplers.isEmpty else { return }
-        for (index, output) in outputs.enumerated() {
-            let sampler = LensObstructionSampler(context: context, report: { report(index, $0) })
-            samplers.append(sampler)
-            output.setSampleBufferDelegate(sampler, queue: worker)
-        }
-    }
-}
-
-/// Detects a broad, smooth, warm-colored region entering from an image edge.
-/// Requires surrounding scene detail: color or darkness alone never triggers a hint.
-struct NearLensObstruction {
-    static let side = 64
-    static func candidate(rgba: [UInt8]) -> Bool {
-        guard rgba.count == side * side * 4 else { return false }
-        struct Tile { var warm = 0.0; var texture = 0.0; var red = 0.0 }
-        var tiles = Array(repeating: Tile(), count: 64)
-        func color(_ x: Int, _ y: Int) -> (Double, Double, Double) {
-            let i = (y * side + x) * 4
-            return (Double(rgba[i]) / 255, Double(rgba[i + 1]) / 255, Double(rgba[i + 2]) / 255)
-        }
-        for y in 0..<side {
-            for x in 0..<side {
-                let (r, g, b) = color(x, y)
-                let l = (r + g + b) / 3
-                let i = (y / 8) * 8 + x / 8
-                tiles[i].red += (r - b) / 64
-                if r > g * 1.08 && g > b * 1.04 && r - b > 0.06 && l > 0.035 && l < 0.9 { tiles[i].warm += 1 / 64.0 }
-                // Compare within each tile so its boundary does not count as texture.
-                if x % 8 < 7 && y % 8 < 7 {
-                    let a = color(x + 1, y), c = color(x, y + 1)
-                    let horizontal: Double = abs(r - a.0) + abs(g - a.1) + abs(b - a.2)
-                    let vertical: Double = abs(r - c.0) + abs(g - c.1) + abs(b - c.2)
-                    tiles[i].texture += (horizontal + vertical) / 294.0
-                }
-            }
-        }
-        let eligible = tiles.map { $0.warm >= 0.8 && $0.texture < 0.025 }
-        var visited = Set<Int>()
-        for start in 0..<64 where eligible[start] && !visited.contains(start) {
-            var component = [start]; visited.insert(start)
-            var cursor = 0
-            while cursor < component.count {
-                let i = component[cursor]; cursor += 1
-                let neighbors = [(i % 8 > 0 ? i - 1 : -1), (i % 8 < 7 ? i + 1 : -1), (i >= 8 ? i - 8 : -1), (i < 56 ? i + 8 : -1)]
-                for n in neighbors where n >= 0 && eligible[n] && !visited.contains(n) { visited.insert(n); component.append(n) }
-            }
-            guard component.count >= 8 && component.count <= 48,
-                  component.filter({ $0 % 8 == 0 || $0 % 8 == 7 || $0 < 8 || $0 >= 56 }).count >= 3 else { continue }
-            let region = Set(component)
-            let other = (0..<64).filter { !region.contains($0) }
-            let texture = component.reduce(0.0) { $0 + tiles[$1].texture } / Double(component.count)
-            let detailed = other.filter { tiles[$0].texture > max(0.012, texture * 2.5) }
-            let redness = component.reduce(0.0) { $0 + tiles[$1].red } / Double(component.count)
-            let backgroundRed = other.reduce(0.0) { $0 + tiles[$1].red } / Double(other.count)
-            if detailed.count >= 6 && redness - backgroundRed > 0.05 { return true }
-        }
-        return false
-    }
-}
-
-private final class LensObstructionSampler: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
-    private let lock = NSLock()
-    private var active = true
-    private var lastSample = -Double.infinity
-    private var evidence = LensWarningEvidence()
-    private let report: (Bool) -> Void
-    private let context: CIContext
-    private var pixels = [UInt8](repeating: 0, count: NearLensObstruction.side * NearLensObstruction.side * 4)
-    init(context: CIContext, report: @escaping (Bool) -> Void) { self.context = context; self.report = report }
-    private var isActive: Bool { lock.lock(); defer { lock.unlock() }; return active }
-    func cancel() {
-        lock.lock(); active = false; lock.unlock()
-        DispatchQueue.main.async { [report] in report(false) }
-    }
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        let now = ProcessInfo.processInfo.systemUptime
-        guard isActive, now - lastSample >= 1.0,
-              let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        lastSample = now
-        autoreleasepool {
-            let input = CIImage(cvPixelBuffer: buffer)
-            let scale = min(1, 320 / max(input.extent.width, input.extent.height))
-            let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-            guard let image = context.createCGImage(small, from: small.extent), isActive else { return }
-            let request = VNDetectHumanHandPoseRequest()
-            request.maximumHandCount = 2
-            let dimension = CGFloat(NearLensObstruction.side)
-            let probe = input.transformed(by: CGAffineTransform(scaleX: dimension / input.extent.width, y: dimension / input.extent.height))
-            pixels.withUnsafeMutableBytes { bytes in
-                if let address = bytes.baseAddress {
-                    context.render(probe, toBitmap: address, rowBytes: NearLensObstruction.side * 4,
-                                   bounds: CGRect(x: 0, y: 0, width: dimension, height: dimension), format: .RGBA8,
-                                   colorSpace: CGColorSpaceCreateDeviceRGB())
-                }
-            }
-            var candidate = NearLensObstruction.candidate(rgba: pixels)
-            var recognizedEdgeHand = false
-            do {
-                try VNImageRequestHandler(cgImage: image, orientation: .up).perform([request])
-                for hand in request.results ?? [] {
-                    let points = try hand.recognizedPoints(.all).values.filter { $0.confidence >= 0.5 }.map(\.location)
-                    recognizedEdgeHand = recognizedEdgeHand || LensWarningEvidence.edgeHand(points)
-                }
-            } catch { /* Keep independent near-lens evidence if hand pose fails. */ }
-            candidate = candidate || recognizedEdgeHand
-            let old = evidence.warning
-            // Color/blur is ambiguous (wood, desks, warm lighting); require a longer run.
-            let warning = evidence.observe(candidate, requiredHits: recognizedEdgeHand ? 2 : 4)
-            guard old != warning else { return }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.isActive else { return }
-                self.report(warning)
-            }
-        }
     }
 }

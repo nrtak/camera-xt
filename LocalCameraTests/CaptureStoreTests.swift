@@ -197,21 +197,29 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(CameraFocusStatus.label(automaticAvailable: true, adjusting: false, locked: false), "Auto focus")
     }
 
-    func testInsetCameraNeverCoversMainRailInAnyPortraitCorner() {
-        for size in [CGSize(width: 320, height: 568), CGSize(width: 390, height: 760), CGSize(width: 430, height: 932)] {
-            let bounds = CGRect(origin: .zero, size: size)
-            let originalRail = PreviewGeometry.sideRailFrame(bounds: bounds, topInset: 8, bottomInset: 142)
-            for corner in 0..<4 {
-                let inset = PreviewGeometry.pictureInPictureFrame(bounds: bounds, corner: corner, topInset: 8, bottomInset: 142)
-                let rail = PreviewGeometry.avoidingOverlay(rail: originalRail, overlay: inset)
-                XCTAssertTrue(bounds.contains(inset))
-                XCTAssertTrue(bounds.contains(rail))
-                XCTAssertGreaterThanOrEqual(rail.height, 44)
-                XCTAssertFalse(rail.intersects(inset))
-                if corner % 2 == 0 { XCTAssertEqual(rail, originalRail) }
+    func testFloatingLensPreservesAspectAndStaysInsideComposition() {
+        for area in [CGRect(x: 8, y: 30, width: 304, height: 320), CGRect(x: 100, y: 8, width: 500, height: 180)] {
+            for aspect in [CGFloat(0.75), 1, 16.0 / 9.0] {
+                let home = PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: 0.38, position: .zero)
+                XCTAssertEqual(home.origin, area.origin)
+                let moved = PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: 0.38,
+                    position: .zero, translation: CGSize(width: 10_000, height: 10_000))
+                XCTAssertEqual(moved.maxX, area.maxX, accuracy: 0.001)
+                XCTAssertEqual(moved.maxY, area.maxY, accuracy: 0.001)
+                XCTAssertEqual(moved.width / moved.height, aspect, accuracy: 0.001)
+                let resized = PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: 2,
+                    position: CGPoint(x: 1, y: 1), translation: CGSize(width: -10_000, height: -10_000))
+                XCTAssertGreaterThanOrEqual(resized.width, home.width)
+                XCTAssertEqual(resized.origin, home.origin)
+                XCTAssertTrue(area.insetBy(dx: -0.001, dy: -0.001).contains(resized))
             }
         }
-        XCTAssertEqual(PreviewGeometry.pictureInPictureFrame(bounds: .zero, corner: 0, topInset: 8, bottomInset: 8), .zero)
+        XCTAssertEqual(PreviewGeometry.companionFrame(in: .zero, aspect: 1, scale: 0.38, position: .zero), .zero)
+        XCTAssertEqual(PreviewGeometry.companionFrame(in: CGRect(x: 0, y: 0, width: 320, height: 568),
+            aspect: .nan, scale: 0.38, position: .zero), .zero)
+    }
+
+    func testObscuredRailWithNoRoomIsHidden() {
         let rail = CGRect(x: 100, y: 10, width: 52, height: 44)
         XCTAssertEqual(PreviewGeometry.avoidingOverlay(rail: rail, overlay: rail), .zero)
     }
@@ -385,41 +393,6 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(PreviewGeometry.controlFrame(image: .zero, bounds: CGRect(x: 0, y: 0, width: 100, height: 50), topInset: 30, bottomInset: 30, height: 44, atTop: true), .zero)
     }
 
-    private func obstructionFixture(_ obstructed: (Int, Int) -> Bool) -> [UInt8] {
-        var bytes = [UInt8]()
-        for y in 0..<64 {
-            for x in 0..<64 {
-                let detail: UInt8 = (x + y).isMultiple(of: 2) ? 90 : 140
-                bytes += obstructed(x, y) ? [180, 90, 60, 255] : [detail, detail, detail, 255]
-            }
-        }
-        return bytes
-    }
-
-    func testBlurredObstructionAtEveryEdge() {
-        for edge in 0..<4 {
-            let bytes = obstructionFixture { x, y in
-                switch edge {
-                case 0: return x < 16
-                case 1: return x >= 48
-                case 2: return y < 16
-                default: return y >= 48
-                }
-            }
-            XCTAssertTrue(NearLensObstruction.candidate(rgba: bytes))
-        }
-    }
-
-    func testObstructionRejectsUniformCenteredAndInvalidScenes() {
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: []))
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: [UInt8](repeating: 0, count: 64 * 64 * 4)))
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: obstructionFixture { _, _ in true }))
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: obstructionFixture { _, _ in false }))
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: obstructionFixture { x, y in
-            (16..<48).contains(x) && (16..<48).contains(y)
-        }))
-    }
-
     func testOverlayChromeProtectsTopAndBottomWithoutBlockingComposition() {
         let frame = CGRect(x: 0, y: 0, width: 390, height: 760)
         for x in stride(from: 0, through: 389, by: 17) {
@@ -434,61 +407,6 @@ final class CaptureStoreTests: XCTestCase {
             controlStripHeight: 220, topControlStripHeight: 156))
         XCTAssertFalse(PreviewGeometry.acceptsFocus(at: CGPoint(x: 195, y: 300), bounds: frame,
             controlStripHeight: 220, topControlStripHeight: .nan))
-    }
-
-    func testAmbiguousLensWarningRequiresFourConsecutiveSamples() {
-        var evidence = LensWarningEvidence()
-        for _ in 0..<3 { XCTAssertFalse(evidence.observe(true, requiredHits: 4)) }
-        XCTAssertFalse(evidence.observe(false, requiredHits: 4))
-        for _ in 0..<3 { XCTAssertFalse(evidence.observe(true, requiredHits: 4)) }
-        XCTAssertTrue(evidence.observe(true, requiredHits: 4))
-        XCTAssertTrue(evidence.observe(false, requiredHits: 4))
-        XCTAssertFalse(evidence.observe(false, requiredHits: 4))
-    }
-
-    func testWarmSceneWithSimilarColoredEdgeDoesNotTriggerLensWarning() {
-        var bytes = obstructionFixture { x, _ in x < 16 }
-        for y in 0..<64 {
-            for x in 0..<16 {
-                let offset = (y * 64 + x) * 4
-                bytes[offset] = 180; bytes[offset + 1] = 160; bytes[offset + 2] = 140
-            }
-            for x in 16..<64 {
-                let offset = (y * 64 + x) * 4
-                bytes[offset] += 30; bytes[offset + 1] += 15
-            }
-        }
-        XCTAssertFalse(NearLensObstruction.candidate(rgba: bytes))
-    }
-
-    func testLensWarningNeedsPersistentEvidenceAndClears() {
-        var evidence = LensWarningEvidence()
-        XCTAssertFalse(evidence.observe(true))
-        XCTAssertFalse(evidence.observe(false))
-        XCTAssertFalse(evidence.observe(true))
-        XCTAssertTrue(evidence.observe(true))
-        XCTAssertTrue(evidence.observe(false))
-        XCTAssertFalse(evidence.observe(false))
-    }
-
-    func testLensWarningRejectsCenteredSmallAndInvalidHands() {
-        XCTAssertFalse(LensWarningEvidence.edgeHand([CGPoint(x: 0.3, y: 0.3), CGPoint(x: 0.5, y: 0.5), CGPoint(x: 0.7, y: 0.7)]))
-        XCTAssertFalse(LensWarningEvidence.edgeHand([CGPoint(x: 0.01, y: 0.3), CGPoint(x: 0.02, y: 0.32), CGPoint(x: 0.04, y: 0.34)]))
-        XCTAssertFalse(LensWarningEvidence.edgeHand([CGPoint(x: CGFloat.nan, y: 0.3), .zero, CGPoint(x: 0.4, y: 0.4)]))
-        XCTAssertFalse(LensWarningEvidence.edgeHand([.zero]))
-    }
-
-    func testLensWarningDetectsEachEdgeAndKeepsLensesIndependent() {
-        for points in [
-            [CGPoint(x: 0.02, y: 0.3), CGPoint(x: 0.2, y: 0.4), CGPoint(x: 0.3, y: 0.5)],
-            [CGPoint(x: 0.98, y: 0.3), CGPoint(x: 0.8, y: 0.4), CGPoint(x: 0.7, y: 0.5)],
-            [CGPoint(x: 0.3, y: 0.02), CGPoint(x: 0.4, y: 0.2), CGPoint(x: 0.5, y: 0.3)],
-            [CGPoint(x: 0.3, y: 0.98), CGPoint(x: 0.4, y: 0.8), CGPoint(x: 0.5, y: 0.7)]
-        ] { XCTAssertTrue(LensWarningEvidence.edgeHand(points)) }
-        var main = LensWarningEvidence(), ultra = LensWarningEvidence()
-        _ = main.observe(true)
-        XCTAssertTrue(main.observe(true))
-        XCTAssertFalse(ultra.observe(false))
     }
 
     func testPreviewControlsNeverBecomeFocusTaps() {
@@ -541,6 +459,34 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(summary?.thumbnail, Data([7]))
         let full = try await store.load("recent.plist")
         XCTAssertEqual(full?.photos.first?.data, Data([1, 2, 3]))
+    }
+
+    @MainActor
+    func testRetryUsesExistingProtectedPhotoAndRequiresConfirmationAfterInterruptedSave() async throws {
+        struct DeniedSaver: PhotoSaving {
+            func save(_ photo: CapturedPhoto) async throws { throw PhotoLibrarySaver.SaveError.denied }
+            func saveVideo(_ url: URL) async throws { throw PhotoLibrarySaver.SaveError.denied }
+        }
+        let store = CaptureStore(root: root)
+        try await store.stage(photo())
+        let before = try await store.load("pending.plist")
+        try await store.beginSave()
+        let model = CameraViewModel(saver: DeniedSaver(), store: store)
+        for _ in 0..<200 {
+            if !model.restoring { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertTrue(model.saveNeedsConfirmation)
+        await model.retrySave()
+        XCTAssertTrue(model.saveNeedsConfirmation)
+        await model.retrySave(confirmPossibleDuplicate: true)
+        XCTAssertTrue(model.recoveryProtected)
+        XCTAssertNotNil(model.pendingPhoto)
+        XCTAssertTrue(model.message?.contains("Not saved to Photos") == true)
+        let after = try await store.load("pending.plist")
+        XCTAssertEqual(after?.captureID, before?.captureID)
+        XCTAssertEqual(after?.photos.first?.fileName, before?.photos.first?.fileName)
+        XCTAssertEqual(after?.photos.first?.data, Data([1, 2, 3]))
     }
 
     func testUncertainSaveAndConfirmedSaveSurviveRelaunch() async throws {
@@ -875,7 +821,11 @@ final class CaptureStoreTests: XCTestCase {
         model.setDualEnabled(true)
         XCTAssertEqual(model.captureStyle, "Auto")
         XCTAssertEqual(model.photoAspect, .wide, "Dropping a Single-only style must not reset framing")
+        model.timerSeconds = 10
+        model.burstEnabled = true
         model.resetControls()
+        XCTAssertEqual(model.timerSeconds, 0)
+        XCTAssertFalse(model.burstEnabled)
         XCTAssertEqual(model.photoAspect, .full, "An explicit reset restores the original framing")
         model.setActive(false)
     }
@@ -1078,6 +1028,9 @@ final class CaptureStoreTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertFalse(model.restoring)
+        model.reviewingBurst = true
+        XCTAssertFalse(model.canUseRecovery, "Burst review has its own Save and Discard actions")
+        model.reviewingBurst = false
         model.setActive(false)
     }
 
@@ -1115,6 +1068,12 @@ final class CaptureStoreTests: XCTestCase {
         setup.videoStabilization = VideoStabilizationSetting.smooth.rawValue
         let data = try JSONEncoder().encode(setup)
         let restored = try JSONDecoder().decode(SavedCameraSetup.self, from: data)
+        XCTAssertEqual(restored.restoredDualMode, .fast)
+        var night = restored
+        night.style = "Night"
+        XCTAssertEqual(night.restoredDualMode, .detail)
+        night.style = "Auto"; night.dualMode = "Older preset"
+        XCTAssertEqual(night.restoredDualMode, .detail)
         XCTAssertEqual(restored.panorama, true)
         XCTAssertEqual(restored.panoramaMethod, "Stitch")
         XCTAssertEqual(restored.panoramaDirection, "Left")
@@ -1535,6 +1494,8 @@ final class CaptureStoreTests: XCTestCase {
         let proMain = CameraLens(id: "m", name: "Wide", isFront: false, zoomFactor: 1, maximumZoom: 16, secondaryZooms: [2])
         let tele = CameraLens(id: "t", name: "Telephoto", isFront: false, zoomFactor: 5, maximumZoom: 16)
         XCTAssertEqual(ZoomShortcuts.make([tele, proMain, ultra]).map(\.value), [0.5, 1, 2, 5])
+        let tele4 = CameraLens(id: "t", name: "Telephoto", isFront: false, zoomFactor: 4, maximumZoom: 16, secondaryZooms: [2])
+        XCTAssertEqual(ZoomShortcuts.make([ultra, proMain, tele4]).map(\.value), [0.5, 1, 2, 4, 8])
         let tele3 = CameraLens(id: "t", name: "Telephoto", isFront: false, zoomFactor: 3, maximumZoom: 16)
         XCTAssertEqual(ZoomShortcuts.make([ultra, proMain, tele3]).map(\.value), [0.5, 1, 2, 3])
     }
@@ -1617,10 +1578,55 @@ final class CaptureStoreTests: XCTestCase {
         let protected = try await store.stageVideo(source)
         try FileManager.default.removeItem(at: source)
         XCTAssertEqual(try Data(contentsOf: protected), data)
+        try await store.beginSave()
+        let originalRecord = try await store.load("pending.plist")
         let retried = try await store.stageVideo(protected)
         XCTAssertEqual(retried, protected)
         let restored = try await CaptureStore(root: root).load("pending.plist")
         XCTAssertEqual(restored?.isVideo, true)
+        XCTAssertEqual(restored?.captureID, originalRecord?.captureID)
+        XCTAssertEqual(restored?.saveAttempted, true)
+        let movie = try await store.videoURL()
+        XCTAssertEqual(movie, protected)
+        _ = try await store.finish(thumbnail: Data([7]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: protected.path))
+    }
+
+    func testReplacingPendingMovieKeepsOnlyCurrentMovieAndLeavesUnrelatedVideos() async throws {
+        let store = CaptureStore(root: root)
+        let source = root.appendingPathComponent("source.mov")
+        try Data([1]).write(to: source)
+        let oldMovie = try await store.stageVideo(source)
+        let replacement = root.appendingPathComponent("replacement.mov")
+        try Data([2]).write(to: replacement)
+        let newMovie = try await store.stageVideo(replacement)
+        XCTAssertNotEqual(oldMovie, newMovie)
+        XCTAssertEqual(try Data(contentsOf: newMovie), Data([2]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldMovie.path))
+        try await store.discard()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: newMovie.path))
+        XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: replacement), Data([2]))
+    }
+
+    func testLegacyPendingMovieRemainsRecoverable() async throws {
+        let url = root.appendingPathComponent("pending.mov")
+        try Data([1, 2]).write(to: url)
+        let record = CaptureStore.Record(photos: [], videoName: "pending.mov")
+        try PropertyListEncoder().encode(record).write(to: root.appendingPathComponent("pending.plist"))
+        let store = CaptureStore(root: root)
+        let recovered = try await store.videoURL()
+        XCTAssertEqual(recovered, url)
+        try await store.discard()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testFineZoomKeepsNeighboringPresetAvailable() {
+        let lens = CameraLens(id: "wide", name: "Wide", isFront: false, zoomFactor: 1)
+        let preset = ZoomShortcut(lens: lens, multiplier: 2)
+        XCTAssertTrue(preset.matches(1.9999))
+        XCTAssertFalse(preset.matches(1.8))
+        XCTAssertFalse(preset.matches(.nan))
     }
     func testMissingVideoDoesNotReplacePhotoRecovery() async throws {
         let store = CaptureStore(root: root)
