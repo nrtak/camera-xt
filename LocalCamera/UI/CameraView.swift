@@ -668,7 +668,7 @@ struct CameraView: View {
 
     private func lensChip(_ title: String, index: Int) -> some View {
         return HStack(spacing: 4) {
-            Text(title + " · " + name).lineLimit(1).minimumScaleFactor(0.7)
+            Text(title + " · " + dualLensName(index)).lineLimit(1).minimumScaleFactor(0.7)
             Image(systemName: "chevron.down").font(.caption2)
         }
         .font(.caption.weight(.semibold)).padding(.horizontal, 10).frame(minWidth: 44, minHeight: 44)
