@@ -43,6 +43,7 @@ actor CaptureStore {
     struct Photo: Codable {
         var data: Data
         var fileName: String?
+        let byteCount: Int?
         let width: Int32
         let height: Int32
         let label: String
@@ -50,6 +51,7 @@ actor CaptureStore {
         let aspectRatio: String?
         init(_ photo: CapturedPhoto, index: Int) {
             data = photo.data; width = photo.dimensions.width; height = photo.dimensions.height
+            byteCount = photo.data.count
             details = photo.details
             aspectRatio = photo.aspectRatio.rawValue
             label = photo.lensLabel ?? "Photo \(index + 1)"
@@ -64,6 +66,7 @@ actor CaptureStore {
         var saveAttempted: Bool?
         var photos: [Photo]
         var videoName: String?
+        var videoByteCount: Int64?
         var thumbnail: Data?
         var warning: String?
         var saved = false
@@ -118,8 +121,12 @@ actor CaptureStore {
                 guard validPhotoName(file) else { throw CocoaError(.fileReadCorruptFile) }
                 record.photos[index].data = try Data(contentsOf: root.appendingPathComponent(file), options: .mappedIfSafe)
             } else if !includingPhotos { record.photos[index].data = Data() }
-            if pending && includingPhotos && record.photos[index].data.isEmpty {
-                throw CocoaError(.fileReadCorruptFile)
+            if includingPhotos {
+                let photo = record.photos[index]
+                if pending && photo.data.isEmpty { throw CocoaError(.fileReadCorruptFile) }
+                if let expected = photo.byteCount, photo.data.count != expected {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
             }
         }
         return record
@@ -148,12 +155,17 @@ actor CaptureStore {
         cleanupCaptureFiles()
     }
     func stageVideo(_ source: URL) throws -> URL {
-        try validateMovie(source)
+        let byteCount = try validateMovie(source)
         try prepare()
         let previous = try load("pending.plist", includingPhotos: false)
         if let name = previous?.videoName {
             let existing = try videoFile(named: name)
-            if existing.standardizedFileURL == source.standardizedFileURL { return existing }
+            if existing.standardizedFileURL == source.standardizedFileURL {
+                if let expected = previous?.videoByteCount, byteCount != expected {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                return existing
+            }
         }
 
         let id = UUID().uuidString
@@ -165,7 +177,8 @@ actor CaptureStore {
             do { try files.linkItem(at: source, to: destination) }
             catch { try files.copyItem(at: source, to: destination) }
             try files.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
-            try write(Record(captureID: id, photos: [], videoName: name), name: "pending.plist")
+            guard try validateMovie(destination) == byteCount else { throw CocoaError(.fileReadCorruptFile) }
+            try write(Record(captureID: id, photos: [], videoName: name, videoByteCount: byteCount), name: "pending.plist")
         } catch {
             try? files.removeItem(at: destination)
             throw error
@@ -173,12 +186,13 @@ actor CaptureStore {
         cleanupCaptureFiles()
         return destination
     }
-    private func validateMovie(_ url: URL) throws {
+    private func validateMovie(_ url: URL) throws -> Int64 {
         let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular,
               let size = attributes[.size] as? NSNumber, size.int64Value > 0 else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        return size.int64Value
     }
     private func videoFile(named name: String) throws -> URL {
         guard name == "pending.mov" || isManagedMovie(name) else { throw CocoaError(.fileReadCorruptFile) }
@@ -189,9 +203,11 @@ actor CaptureStore {
         return UUID(uuidString: String(name.dropFirst(8).dropLast(4))) != nil
     }
     func videoURL() throws -> URL {
-        guard let name = try load("pending.plist", includingPhotos: false)?.videoName else { throw CocoaError(.fileReadNoSuchFile) }
+        guard let record = try load("pending.plist", includingPhotos: false),
+              let name = record.videoName else { throw CocoaError(.fileReadNoSuchFile) }
         let url = try videoFile(named: name)
-        try validateMovie(url)
+        let size = try validateMovie(url)
+        if let expected = record.videoByteCount, size != expected { throw CocoaError(.fileReadCorruptFile) }
         return url
     }
     func finish(thumbnail: Data?) throws -> Record? {

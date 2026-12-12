@@ -26,6 +26,30 @@ final class ControlUpdateWaiters {
     }
 }
 
+/// A settings acknowledgment can outlive the lens, mode or foreground session
+/// that requested it. Keep focus actions ordered and accept only one shutter tap.
+@MainActor
+final class DeferredCameraActions {
+    private var generation = 0
+    private var shutterPending = false
+
+    func cancel() {
+        generation &+= 1
+        shutterPending = false
+    }
+
+    func prepare(shutter: Bool, action: @escaping () -> Void) -> ((Bool) -> Void)? {
+        if shutter && shutterPending { return nil }
+        if shutter { shutterPending = true }
+        let requested = generation
+        return { [weak self] applied in
+            guard let self, self.generation == requested else { return }
+            if shutter { self.shutterPending = false }
+            if applied { action() }
+        }
+    }
+}
+
 enum CameraLaunchPreferences {
     static let policyKey = "camera.rememberSetup"
     static let setupKey = "camera.savedSetup"
@@ -56,7 +80,6 @@ struct SavedCameraSetup: Codable, Equatable {
     var burst: Bool
     var videoWidth: Int32
     var videoFPS: Int32
-    var stabilization: Bool
     var depth: Bool
     var eye: Bool
     var analysis: String
@@ -67,7 +90,6 @@ struct SavedCameraSetup: Codable, Equatable {
     var longExposureStyle: String? = nil
     var longExposureSeconds: Double? = nil
     var photoAspect: String? = nil
-    var videoStabilization: String? = nil
 }
 
 @MainActor
@@ -219,11 +241,11 @@ final class CameraViewModel: ObservableObject {
             dual: camera.dualEnabled, dualMode: camera.dualMode.rawValue, style: captureStyle,
             controls: controls, bias: exposureBias, dualBrightness: dualBrightness, zooms: camera.zooms,
             timer: timerSeconds, burst: burstEnabled, videoWidth: videoWidth, videoFPS: videoFPS,
-            stabilization: stabilization, depth: camera.depthEnabled, eye: camera.eyeFocusEnabled,
+            depth: camera.depthEnabled, eye: camera.eyeFocusEnabled,
             analysis: camera.analysisMode, exposurePointOnly: exposurePointOnly,
             panorama: panoramaSelected, panoramaMethod: panoramaMethod.rawValue, panoramaDirection: panoramaDirection.rawValue,
             longExposureStyle: longExposureStyle.rawValue, longExposureSeconds: LongExposureLimits.duration(longExposureSeconds),
-            photoAspect: photoAspect.rawValue, videoStabilization: videoStabilization.rawValue)
+            photoAspect: photoAspect.rawValue)
         guard setup != lastObservedSetup else { return }
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         if let data = try? encoder.encode(setup), data != lastSavedSetup {
@@ -234,25 +256,23 @@ final class CameraViewModel: ObservableObject {
     }
 
     private func restoreSetupIfReady() {
-        guard let saved = launchSetup, camera.running, canConfigure else { return }
+        guard let saved = launchSetup, active, camera.running, !camera.previewUnavailable, canConfigure else { return }
         if launchStage == 0 {
             launchStage = 1
             if let id = saved.lensID, camera.lenses.contains(where: { $0.id == id }), camera.selectedID != id {
-                configuring = true; engine.select(id); return
+                engine.select(id, revision: beginConfiguration())
+                return
             }
         }
         if launchStage == 1 {
             launchStage = 2
             // Each launch starts at the best supported recording preset.
             videoWidth = 0; videoFPS = 0
-            videoStabilization = VideoStabilizationSetting.restored(saved.videoStabilization, legacyEnabled: saved.stabilization)
             if saved.dual && camera.dualAvailable {
-                configuring = true
-                engine.setDualEnabled(true, mode: saved.restoredDualMode)
+                engine.setDualEnabled(true, mode: saved.restoredDualMode, revision: beginConfiguration())
                 return
             } else if saved.video {
-                configuring = true
-                engine.setVideoMode(true, width: videoWidth, fps: videoFPS, stabilization: videoStabilization)
+                engine.setVideoMode(true, width: videoWidth, fps: videoFPS, revision: beginConfiguration())
                 return
             }
         }
@@ -392,8 +412,6 @@ final class CameraViewModel: ObservableObject {
     @Published private(set) var pendingVideo: URL?
     @Published var videoWidth: Int32 = 0
     @Published var videoFPS: Int32 = 0
-    @Published var videoStabilization: VideoStabilizationSetting = .automatic
-    var stabilization: Bool { videoStabilization != .off }
     @Published var timerSeconds = 0
     @Published private(set) var countdown = 0
     private var timerTask: Task<Void, Never>?
@@ -473,37 +491,12 @@ final class CameraViewModel: ObservableObject {
         guard !busy, !configuring, !hasPendingCapture, !camera.recording else { return }
         if camera.dualEnabled {
             modeAfterDual = selected
-            configuring = true
-            engine.setDualEnabled(false, resumeSingleCamera: selected != .video)
+            engine.setDualEnabled(false, resumeSingleCamera: selected != .video, revision: beginConfiguration())
             return
         }
         preparingMode = selected
         if selected != mode { resetTemporarySettings() }
-        configuring = true
-        engine.setVideoMode(selected == .video, width: videoWidth, fps: videoFPS, stabilization: videoStabilization) { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.camera = snapshot
-                self.mode = snapshot.videoMode ? .video : .photo
-                if snapshot.videoMode, let quality = snapshot.videoQuality {
-                    self.videoWidth = quality.width
-                    self.videoFPS = quality.fps
-                    self.videoStabilization = snapshot.stabilizationSetting
-                }
-                self.preparingMode = nil
-                self.configuring = false
-                if let panorama = self.requestedPanorama {
-                    self.requestedPanorama = nil
-                    if self.mode == .photo && panorama { self.enablePanorama() }
-                }
-                if let failure = snapshot.message { self.message = failure }
-            }
-        }
-    }
-    func cycleVideoStabilization() {
-        guard canConfigure, mode == .video else { return }
-        videoStabilization = videoStabilization.next
-        applyVideoSettings()
+        engine.setVideoMode(selected == .video, width: videoWidth, fps: videoFPS, revision: beginConfiguration())
     }
     func applyVideoSettings() { selectMode(.video) }
     func selectVideoQuality(_ quality: VideoQuality) {
@@ -534,10 +527,7 @@ final class CameraViewModel: ObservableObject {
         }
         guard canShutter else { return }
         if controlsNeedApply && !camera.recording && !camera.dualEnabled {
-            flushPendingControls { [weak self] applied in
-                guard applied, let self, self.active else { return }
-                self.shutter()
-            }
+            afterControlUpdate(shutter: true) { $0.shutter() }
             return
         }
         if haptics { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
@@ -599,6 +589,14 @@ final class CameraViewModel: ObservableObject {
         didSet { if captureStyle != oldValue { modeAdvice = nil } }
     }
     @Published private(set) var configuring = false
+    private var configurationRevision = 0
+
+    private func beginConfiguration() -> Int {
+        deferredActions.cancel()
+        configurationRevision &+= 1
+        configuring = true
+        return configurationRevision
+    }
     @Published var exposureBias: Float = 0 {
         didSet { engine.setExposureBias(exposureBias) }
     }
@@ -609,23 +607,19 @@ final class CameraViewModel: ObservableObject {
             resetTemporarySettings()
             message = "\(previousStyle) is available in Single only. Switched to Dual Photo."
         }
-        configuring = true
         if enabled && burstEnabled { burstEnabled = false; clearModeAdvice() }
-        engine.setDualEnabled(enabled, mode: enabled && captureStyle == "Night" ? .detail : nil)
+        engine.setDualEnabled(enabled, mode: enabled && captureStyle == "Night" ? .detail : nil,
+                              revision: beginConfiguration())
     }
     func setDualMode(_ mode: DualShotMode) {
         guard canConfigure, camera.dualEnabled, mode != camera.dualMode else { return }
-        configuring = true
-        engine.setDualEnabled(true, mode: mode)
+        engine.setDualEnabled(true, mode: mode, revision: beginConfiguration())
     }
     func focus(at point: CGPoint, locked: Bool) {
         guard !camera.dualEnabled, camera.running, canConfigure else { return }
         // Do not change focus until pending edits have actually reached the camera.
         if controlsNeedApply {
-            flushPendingControls { [weak self] applied in
-                guard applied, let self, self.active else { return }
-                self.focus(at: point, locked: locked)
-            }
+            afterControlUpdate { $0.focus(at: point, locked: locked) }
             return
         }
         if !exposurePointOnly { controls.automaticFocus = true; controls.facePriority = false }
@@ -641,10 +635,7 @@ final class CameraViewModel: ObservableObject {
     func unlockFocus(_ index: Int? = nil) {
         guard camera.running, canConfigure, camera.dualEnabled == (index != nil) else { return }
         if index == nil && controlsNeedApply {
-            flushPendingControls { [weak self] applied in
-                guard applied, let self, self.active else { return }
-                self.unlockFocus()
-            }
+            afterControlUpdate { $0.unlockFocus() }
             return
         }
         let target = index ?? 0
@@ -653,6 +644,17 @@ final class CameraViewModel: ObservableObject {
         let id = camera.zooms[target].deviceID
         if index == nil { controls.automaticFocus = true; controls.facePriority = false }
         engine.resumeAutoFocus(deviceID: id, dualIndex: index)
+    }
+
+    private let deferredActions = DeferredCameraActions()
+
+    private func afterControlUpdate(shutter: Bool = false, perform: @escaping (CameraViewModel) -> Void) {
+        guard let completion = deferredActions.prepare(shutter: shutter, action: { [weak self] in
+            guard let self, self.active, !self.editingPhoto, self.canConfigure,
+                  self.camera.running, !self.camera.previewUnavailable else { return }
+            perform(self)
+        }) else { return }
+        flushPendingControls(completion: completion)
     }
 
     func flushPendingControls(completion: ((Bool) -> Void)? = nil) {
@@ -797,13 +799,11 @@ final class CameraViewModel: ObservableObject {
     private func continueTool() {
         guard let tool = pendingTool, !configuring else { return }
         if camera.videoMode {
-            configuring = true
-            engine.setVideoMode(false)
+            engine.setVideoMode(false, revision: beginConfiguration())
             return
         }
         if camera.dualEnabled {
-            configuring = true
-            engine.setDualEnabled(false)
+            engine.setDualEnabled(false, revision: beginConfiguration())
             return
         }
         var requiredLens: CameraLens?
@@ -813,8 +813,7 @@ final class CameraViewModel: ObservableObject {
             requiredLens = camera.lenses.first { !$0.isFront && $0.name == "Wide" }
         }
         if let lens = requiredLens, lens.id != camera.selectedID {
-            configuring = true
-            engine.select(lens.id)
+            engine.select(lens.id, revision: beginConfiguration())
             return
         }
         pendingTool = nil
@@ -890,7 +889,7 @@ final class CameraViewModel: ObservableObject {
         }
         engine.onMeter = { [weak self] meter in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, meter.configurationRevision == self.configurationRevision else { return }
                 var updated = self.camera
                 updated.exposureLabel = meter.exposureLabel
                 updated.focusLabel = meter.focusLabel
@@ -900,18 +899,11 @@ final class CameraViewModel: ObservableObject {
                 updated.focusLocked = meter.focusLocked
                 updated.focusStates = meter.focusStates
                 updated.cooling = meter.cooling
-                updated.stabilized = meter.stabilized
-                updated.stabilizationLabel = meter.stabilizationLabel
-                updated.stabilizationAvailable = meter.stabilizationAvailable
-                updated.previewStabilized = meter.previewStabilized
-                updated.previewSmoothingAvailable = meter.previewSmoothingAvailable
                 if self.camera.exposureLabel != updated.exposureLabel || self.camera.focusLabel != updated.focusLabel ||
                     self.camera.currentISO != updated.currentISO || self.camera.currentShutter != updated.currentShutter ||
                     self.camera.flashAvailable != updated.flashAvailable ||
                     self.camera.focusLocked != updated.focusLocked || self.camera.focusStates != updated.focusStates ||
-                    self.camera.cooling != updated.cooling || self.camera.stabilized != updated.stabilized ||
-                    self.camera.stabilizationLabel != updated.stabilizationLabel || self.camera.stabilizationAvailable != updated.stabilizationAvailable ||
-                    self.camera.previewStabilized != updated.previewStabilized || self.camera.previewSmoothingAvailable != updated.previewSmoothingAvailable {
+                    self.camera.cooling != updated.cooling {
                     self.camera = updated
                 }
                 let advice = self.mode == .photo && self.camera.running
@@ -921,7 +913,8 @@ final class CameraViewModel: ObservableObject {
                 else { self.adviceCandidate = advice; self.adviceSamples = 1 }
                 if self.adviceSamples >= 3 && self.sceneAdvice != advice { self.sceneAdvice = advice }
                 self.restoreSetupIfReady()
-                if self.active && !self.camera.dualEnabled && self.controlsNeedApply && self.canConfigure {
+                if self.active && !self.camera.dualEnabled && self.controlsNeedApply &&
+                    self.controlsTask == nil && self.canConfigure {
                     self.applyControls(preserveStyle: true)
                 }
             }
@@ -938,67 +931,75 @@ final class CameraViewModel: ObservableObject {
             }
         }
         engine.onChange = { [weak self] snapshot in
-            Task { @MainActor [weak self] in
-                if let self {
-                    if !snapshot.running || snapshot.previewUnavailable ||
-                        snapshot.selectedID != self.camera.selectedID || snapshot.dualEnabled != self.camera.dualEnabled {
-                        self.cancelCountdown()
-                    }
-                    if snapshot.running, !snapshot.previewUnavailable, let warning = snapshot.message,
-                       !self.hasPendingCapture && !self.busy {
-                        self.message = warning
-                    }
-                    if snapshot.running && self.readyMilliseconds == nil {
-                        self.readyMilliseconds = Int(Date().timeIntervalSince(self.launchTime) * 1000)
-                    }
-                    if snapshot.recording && self.recordingStarted == nil { self.recordingStarted = Date() }
-                    if !snapshot.recording { self.recordingStarted = nil }
-                }
-                let leavingDual = self?.camera.dualEnabled == true && !snapshot.dualEnabled
-                self?.camera = snapshot
-                if snapshot.videoMode, let quality = snapshot.videoQuality {
-                    self?.videoWidth = quality.width
-                    self?.videoFPS = quality.fps
-                    self?.videoStabilization = snapshot.stabilizationSetting
-                }
-                if self?.preparingMode == nil { self?.configuring = false }
-                self?.mode = snapshot.videoMode ? .video : .photo
-                if let self {
-                    if leavingDual && self.controlsNeedApply && !snapshot.videoMode && self.canConfigure && self.modeAfterDual == nil {
-                        self.applyControls(preserveStyle: true)
-                    }
-                    if let failure = snapshot.message, self.modeAfterDual != nil {
-                        self.modeAfterDual = nil
-                        self.message = failure
-                    }
-                    if let selected = self.modeAfterDual, !snapshot.dualEnabled {
-                        self.modeAfterDual = nil
-                        self.selectMode(selected)
-                        return
-                    }
-                    if !self.restoredLens && !snapshot.lenses.isEmpty {
-                        self.restoredLens = true
-                        if let id = self.lastRearLensID,
-                           snapshot.lenses.contains(where: { $0.id == id && !$0.isFront }), id != snapshot.selectedID {
-                            self.configuring = true
-                            self.engine.select(id)
-                            return
-                        }
-                    }
-                    if let failure = snapshot.message, self.pendingTool != nil {
-                        self.pendingTool = nil
-                        self.message = failure
-                    } else { self.continueTool() }
-                    self.restoreSetupIfReady()
-                }
-                if snapshot.recording && self?.recordingRequested == true {
-                    self?.busy = false
-                    self?.recordingRequested = false
-                    self?.message = nil
-                    UIAccessibility.post(notification: .announcement, argument: snapshot.audioRecording ? "Recording started" : "Recording started without sound")
-                }
+            Task { @MainActor [weak self] in self?.receive(snapshot) }
+        }
+    }
+
+    private func receive(_ snapshot: CameraSnapshot) {
+        // Ignore reports queued before a lens or mode change. Only the new
+        // configuration can unlock the shutter or advance setup restoration.
+        guard snapshot.configurationRevision == configurationRevision else { return }
+        let leavingDual = camera.dualEnabled && !snapshot.dualEnabled
+        if !snapshot.running || snapshot.previewUnavailable || snapshot.videoMode != camera.videoMode ||
+            snapshot.selectedID != camera.selectedID || snapshot.dualEnabled != camera.dualEnabled {
+            deferredActions.cancel()
+            cancelCountdown()
+        }
+        if snapshot.running, !snapshot.previewUnavailable, let warning = snapshot.message,
+           !hasPendingCapture && !busy {
+            message = warning
+        }
+        if snapshot.running && readyMilliseconds == nil {
+            readyMilliseconds = Int(Date().timeIntervalSince(launchTime) * 1000)
+        }
+        if snapshot.recording && recordingStarted == nil { recordingStarted = Date() }
+        if !snapshot.recording { recordingStarted = nil }
+        camera = snapshot
+        if snapshot.videoMode, let quality = snapshot.videoQuality {
+            videoWidth = quality.width
+            videoFPS = quality.fps
+        }
+        configuring = false
+        mode = snapshot.videoMode ? .video : .photo
+        if preparingMode != nil {
+            preparingMode = nil
+            if let panorama = requestedPanorama {
+                requestedPanorama = nil
+                if mode == .photo && panorama { enablePanorama() }
+            }
+            if let failure = snapshot.message { message = failure }
+        }
+        if snapshot.recording && recordingRequested {
+            busy = false
+            recordingRequested = false
+            message = nil
+            UIAccessibility.post(notification: .announcement, argument: snapshot.audioRecording ? "Recording started" : "Recording started without sound")
+        }
+        if leavingDual && controlsNeedApply && !snapshot.videoMode && canConfigure && modeAfterDual == nil {
+            applyControls(preserveStyle: true)
+        }
+        if let failure = snapshot.message, modeAfterDual != nil {
+            modeAfterDual = nil
+            message = failure
+        }
+        if let selected = modeAfterDual, !snapshot.dualEnabled {
+            modeAfterDual = nil
+            selectMode(selected)
+            return
+        }
+        if !restoredLens && !snapshot.lenses.isEmpty {
+            restoredLens = true
+            if let id = lastRearLensID,
+               snapshot.lenses.contains(where: { $0.id == id && !$0.isFront }), id != snapshot.selectedID {
+                engine.select(id, revision: beginConfiguration())
+                return
             }
         }
+        if let failure = snapshot.message, pendingTool != nil {
+            pendingTool = nil
+            message = failure
+        } else { continueTool() }
+        restoreSetupIfReady()
     }
 
     var selectedLens: CameraLens? { camera.lenses.first { $0.id == camera.selectedID } }
@@ -1016,12 +1017,13 @@ final class CameraViewModel: ObservableObject {
 
     func setPhotoEditorActive(_ value: Bool) {
         editingPhoto = value
-        if value { engine.stop() }
+        if value { deferredActions.cancel(); engine.stop() }
         else if active && permission == .authorized { engine.start() }
     }
 
     func setActive(_ value: Bool) {
         if !value {
+            deferredActions.cancel()
             saveSetup()
             nightWork?.cancel(); panoramaWake?.yield(()); longExposureDelay?.cancel()
             controlsTask?.cancel(); controlsTask = nil
@@ -1082,8 +1084,7 @@ final class CameraViewModel: ObservableObject {
             lastRearLensID = lens.id
             UserDefaults.standard.set(lens.id, forKey: "camera.preferredRearLens")
         }
-        configuring = true
-        engine.select(lens.id, zoom: zoom)
+        engine.select(lens.id, zoom: zoom, revision: beginConfiguration())
     }
 
     var cameraArrangement: CameraArrangement {
@@ -1114,8 +1115,7 @@ final class CameraViewModel: ObservableObject {
         guard let target = candidates.first(where: { $0.id == lastRearLensID })
                 ?? candidates.first(where: { $0.name == "Wide" }) ?? candidates.first else { return }
         if camera.dualEnabled {
-            configuring = true
-            engine.setDualEnabled(false, singleLensID: target.id)
+            engine.setDualEnabled(false, singleLensID: target.id, revision: beginConfiguration())
         } else {
             select(target)
         }
@@ -1231,6 +1231,7 @@ final class CameraViewModel: ObservableObject {
     func disablePanorama() {
         guard canConfigure else { return }
         clearModeAdvice()
+        deferredActions.cancel()
         panoramaSelected = false
         panoramaReference = nil
     }
@@ -1562,15 +1563,17 @@ final class CameraViewModel: ObservableObject {
         guard canSavePanoramaPhoto, var journal = panoramaRecovery else { return }
         busy = true
         do {
+            pendingPhoto?.warning = "Available photo saved. Panorama could not be completed."
+            try await stagePendingPhotoIfNeeded()
             journal.readyToSave = true
             try await PanoramaFileStore.checkpoint(journal)
             panoramaRecovery = journal
-            pendingPhoto?.warning = "Available photo saved. Panorama could not be completed."
             await savePending()
         } catch {
             message = "Could not prepare the recovered photo. Your shots are still protected."
         }
         busy = false
+        restoreSetupIfReady()
     }
 
     func retrySave(confirmPossibleDuplicate: Bool = false) async {
@@ -1581,7 +1584,10 @@ final class CameraViewModel: ObservableObject {
         }
         saveNeedsConfirmation = false
         recoveryActionRunning = true
-        defer { recoveryActionRunning = false }
+        defer {
+            recoveryActionRunning = false
+            restoreSetupIfReady()
+        }
         if recoveryReadFailed { restoring = true; await restoreCaptures(); return }
         if panoramaRecovery?.saved == true {
             do {
@@ -1795,6 +1801,7 @@ final class CameraViewModel: ObservableObject {
                 message = "Unsaved capture discarded."
             } catch { message = "Could not discard the recovery copy. Try again." }
             busy = false
+            self.restoreSetupIfReady()
             if active { engine.start() }
         }
     }

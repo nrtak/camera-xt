@@ -114,9 +114,21 @@ struct PreviewHealth {
     private(set) var missedChecks = 0
     private(set) var attempts = 0
     private var lastAttempt: TimeInterval?
-    mutating func resetObservation() { missedChecks = 0 }
+    private var healthySince: TimeInterval?
+    mutating func resetObservation() { missedChecks = 0; healthySince = nil }
     mutating func shouldRestart(previewing: Bool, eligible: Bool, now: TimeInterval) -> Bool {
-        guard eligible, !previewing else { missedChecks = 0; return false }
+        if previewing {
+            missedChecks = 0
+            // Give a later, independent stall its own retries after stable playback.
+            if healthySince == nil { healthySince = now }
+            if let healthySince, now - healthySince >= 15 {
+                attempts = 0
+                lastAttempt = nil
+            }
+            return false
+        }
+        healthySince = nil
+        guard eligible else { missedChecks = 0; return false }
         missedChecks += 1
         guard missedChecks >= 5, attempts < 2,
               lastAttempt.map({ now - $0 >= 15 }) ?? true else { return false }
@@ -162,6 +174,11 @@ struct CameraControlChanges {
 }
 
 enum ZoomLimits {
+    static func needsUpdate(current: Double, target: Double, ramping: Bool) -> Bool {
+        // A return to the current value must still stop an in-flight ramp.
+        ramping || abs(current - target) > 0.0001
+    }
+
     static func clamp(_ value: Double, minimum: Double, maximum: Double) -> Double? {
         guard value.isFinite, minimum.isFinite, maximum.isFinite, minimum >= 1, maximum >= minimum else { return nil }
         return min(max(value, minimum), maximum)
@@ -203,73 +220,20 @@ enum ShutterOptions {
     }
 }
 
-enum VideoStabilizationSetting: String, CaseIterable, Codable {
-    case off = "Off", automatic = "Auto", smooth = "Smooth"
-
-    var displayName: String { self == .smooth ? "High" : rawValue }
-
-    var next: VideoStabilizationSetting {
-        switch self {
-        case .off: return .automatic
-        case .automatic: return .smooth
-        case .smooth: return .off
-        }
-    }
-
-    static func restored(_ value: String?, legacyEnabled: Bool) -> VideoStabilizationSetting {
-        VideoStabilizationSetting(rawValue: value ?? "") ?? (legacyEnabled ? .automatic : .off)
-    }
-}
-
-enum CameraStabilizationPolicy {
-    static func pausesSpatialGuides(mode: String, smoothingRequested: Bool, previewStabilized: [Bool]) -> Bool {
-        // Guides come from a separate, unstabilized output. Keep them off until the full frame returns.
-        (mode == "Peaking" || mode == "Highlights") && (smoothingRequested || previewStabilized.contains(true))
-    }
-
-    static func candidates(_ setting: VideoStabilizationSetting, constrained: Bool = false) -> [AVCaptureVideoStabilizationMode] {
-        switch setting {
-        case .off: return []
-        case .automatic: return [.auto]
-        case .smooth:
-            if constrained { return [.standard] }
-            var modes: [AVCaptureVideoStabilizationMode] = [.cinematicExtended, .cinematic, .standard]
-            if #available(iOS 18.0, *) { modes.insert(.cinematicExtendedEnhanced, at: 0) }
-            return modes
-        }
-    }
-
-    static func preferred(_ setting: VideoStabilizationSetting, connectionSupported: Bool,
-                          constrained: Bool = false, supports: (AVCaptureVideoStabilizationMode) -> Bool) -> AVCaptureVideoStabilizationMode {
-        guard connectionSupported else { return .off }
-        return candidates(setting, constrained: constrained).first { $0 == .auto || supports($0) } ?? .off
-    }
-
-    /// All entries must already match the requested resolution, frame rate and pixel format.
-    /// Keep the current format when equally capable, avoiding an unnecessary preview restart.
-    static func preferredFormatIndex(_ setting: VideoStabilizationSetting, count: Int, current: Int?,
-                                     constrained: Bool = false, supports: (Int, AVCaptureVideoStabilizationMode) -> Bool) -> Int? {
+enum MovieFormatSelection {
+    // All candidates already match the chosen resolution and frame rate.
+    static func preferredIndex(count: Int, current: Int?, supportsAuto: (Int) -> Bool) -> Int? {
         guard count > 0 else { return nil }
-        var order = Array(0..<count)
-        if let current, order.contains(current) { order.removeAll { $0 == current }; order.insert(current, at: 0) }
-        let modes = setting == .automatic ? Array(candidates(.smooth, constrained: constrained).reversed()) : candidates(setting, constrained: constrained)
-        for mode in modes {
-            if let index = order.first(where: { supports($0, mode) }) { return index }
-        }
-        return order.first
-    }
-
-    static func label(_ mode: AVCaptureVideoStabilizationMode) -> String {
-        if mode == .off { return "Off" }
-        if mode == .standard { return "Standard" }
-        if mode == .previewOptimized { return "Preview smoothing" }
-        if #available(iOS 18.0, *), mode == .cinematicExtendedEnhanced { return "High · enhanced" }
-        if mode == .cinematicExtended || mode == .cinematic { return "High" }
-        return "Stabilized"
+        let indices = 0..<count
+        let active = current.flatMap { indices.contains($0) ? $0 : nil }
+        if let active, supportsAuto(active) { return active }
+        return indices.first(where: supportsAuto) ?? active ?? 0
     }
 }
 
 struct CameraSnapshot {
+    // Last UI-requested camera change processed by the serial session queue.
+    var configurationRevision = 0
     var zooms: [CameraZoom] = []
 
     var lenses: [CameraLens] = []
@@ -293,12 +257,6 @@ struct CameraSnapshot {
     var videoLabel = "Best available"
     var videoQualities: [VideoQuality] = []
     var videoQuality: VideoQuality?
-    var stabilized = false
-    var stabilizationSetting: VideoStabilizationSetting = .automatic
-    var stabilizationAvailable = false
-    var stabilizationLabel = "Off"
-    var previewStabilized: [Bool] = []
-    var previewSmoothingAvailable: [Bool] = []
     var exposureLabel = ""
     var focusLabel = "Auto focus"
     var minISO: Float = 25
@@ -334,10 +292,6 @@ final class CaptureSessionManager {
     private lazy var dual = DualPhotoCamera(queue: queue)
     private weak var preview: AVCaptureVideoPreviewLayer?
     private weak var secondaryPreview: AVCaptureVideoPreviewLayer?
-    private var smoothPhotoPreview = false
-    private var previewStabilizationPending = false
-    private var movieStabilizationObservation: NSKeyValueObservation?
-    private var previewStabilizationObservations: [NSKeyValueObservation] = []
     private var interfaceOrientation: AVCaptureVideoOrientation = .portrait
     private var sequenceOrientation: AVCaptureVideoOrientation = .portrait
     private final class PreviewReference {
@@ -359,7 +313,6 @@ final class CaptureSessionManager {
     private var dualBias: [Float] = [0, 0]
     private var meterTimer: DispatchSourceTimer?
     private var burstRunning = false
-    private var pendingMemoryFallback = false
     private var pendingMemoryCleanup = false
     private var recoveryPending = false
     private var recoveryAttempts = 0
@@ -372,11 +325,11 @@ final class CaptureSessionManager {
 
     private let analysisOutput = AVCaptureVideoDataOutput()
     private var analyzer: ViewfinderAnalyzer?
-    private var analysisPausedForSmoothing = false
     private let eyeOutput = AVCaptureVideoDataOutput()
     private var eyeTracker: EyeFocusTracker?
     private var eyeGeneration = UUID()
     private var focusRequests: [String: UUID] = [:]
+    private var zoomRequests: [String: UUID] = [:]
     private var lastEyePoint: CGPoint?
     private var eyeStatus = "Eye AF · searching"
 
@@ -395,7 +348,6 @@ final class CaptureSessionManager {
                 self.analyzer?.releaseBuffers()
                 self.onAnalysis?(nil, [])
                 if self.snapshot.dualEnabled && self.dual.busy {
-                    self.pendingMemoryFallback = true
                     self.dual.cancelRemainingCapture()
                 }
                 self.finishMemoryCleanupIfIdle()
@@ -406,6 +358,7 @@ final class CaptureSessionManager {
             self?.queue.async { [weak self] in
                 guard let self, notification.object as? AVCaptureSession === self.activeSession else { return }
                 self.focusRequests.removeAll()
+                self.zoomRequests.removeAll()
                 CameraDiagnostics.shared.record(.interrupted)
                 self.publish(message: "Camera interrupted. It will resume when available.")
             }
@@ -434,10 +387,14 @@ final class CaptureSessionManager {
     private func finishMemoryCleanupIfIdle() {
         guard pendingMemoryCleanup, !burstRunning, processor == nil, movieProcessor == nil, !dual.busy else { return }
         pendingMemoryCleanup = false
+        let hadGuides = snapshot.analysisMode != "Off" || snapshot.eyeFocusEnabled
         disableAnalysis()
         disableEyeFocus()
         if snapshot.dualEnabled {
             setDualEnabled(false, reason: "Memory is low · returned to Single Photo.")
+        } else if hadGuides {
+            publish()
+            onWarning?("Memory is low. Guides and eye tracking were turned off.")
         }
     }
 
@@ -451,20 +408,25 @@ final class CaptureSessionManager {
             if !self.wantsRunning { self.previewHealth = PreviewHealth(); self.previewFailureReported = false }
             if !self.wantsRunning { CameraDiagnostics.shared.record(.sessionStart) }
             self.wantsRunning = true
-            do {
-                if self.input == nil { try self.configure() }
-                else if !self.snapshot.dualEnabled { try self.restoreSingleCamera() }
-                self.finishMemoryCleanupIfIdle()
-                self.connectPreview()
-                if let analyzer = self.analyzer, !self.analysisPausedForSmoothing {
-                    self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue)
-                }
-                if let tracker = self.eyeTracker { self.eyeOutput.setSampleBufferDelegate(tracker, queue: tracker.queue) }
-                if !self.activeSession.isRunning { self.activeSession.startRunning() }
-                self.startMetering()
-                self.publish(message: self.activeSession.isRunning ? nil : "Camera unavailable. Tap Retry camera.")
-            } catch { self.publish(message: error.localizedDescription) }
+            self.startSession()
         }
+    }
+
+    // Session queue only. A retry must not enqueue another start behind a
+    // background stop or change the foreground session's requested state.
+    private func startSession() {
+        guard wantsRunning else { return }
+        do {
+            if input == nil { try configure() }
+            else if !snapshot.dualEnabled { try restoreSingleCamera() }
+            finishMemoryCleanupIfIdle()
+            connectPreview()
+            if let analyzer { analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
+            if let tracker = eyeTracker { eyeOutput.setSampleBufferDelegate(tracker, queue: tracker.queue) }
+            if !activeSession.isRunning { activeSession.startRunning() }
+            startMetering()
+            publish(message: activeSession.isRunning ? nil : "Camera unavailable. Tap Retry camera.")
+        } catch { publish(message: error.localizedDescription) }
     }
 
     func stop() {
@@ -472,6 +434,7 @@ final class CaptureSessionManager {
             CameraDiagnostics.shared.record(.sessionStop)
             self.wantsRunning = false
             self.focusRequests.removeAll()
+            self.zoomRequests.removeAll()
             self.recoveryPending = false
             self.analysisOutput.setSampleBufferDelegate(nil, queue: nil)
             self.eyeOutput.setSampleBufferDelegate(nil, queue: nil)
@@ -525,8 +488,15 @@ final class CaptureSessionManager {
         queue.async {
             guard self.wantsRunning, !self.activeSession.isInterrupted, !self.burstRunning,
                   self.processor == nil, self.movieProcessor == nil, !self.dual.busy else { return }
-            guard self.input != nil else { self.start(); return }
-            self.previewHealth = PreviewHealth(); self.previewFailureReported = false
+            self.previewHealth = PreviewHealth()
+            self.previewFailureReported = false
+            if !self.snapshot.dualEnabled {
+                guard let input = self.input, self.session.inputs.contains(input),
+                      self.session.outputs.contains(self.output) else {
+                    self.startSession()
+                    return
+                }
+            }
             self.restartIdlePreview()
         }
     }
@@ -597,8 +567,9 @@ final class CaptureSessionManager {
         try applyControls(to: device)
     }
 
-    func select(_ id: String, zoom: Double = 1) {
+    func select(_ id: String, zoom: Double = 1, revision: Int) {
         queue.async {
+            self.snapshot.configurationRevision = revision
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode, !self.dual.busy, !self.snapshot.dualEnabled, let oldInput = self.input,
                   let device = self.devices.first(where: { $0.uniqueID == id }) else { self.publish(); return }
             if oldInput.device.uniqueID == device.uniqueID {
@@ -610,39 +581,41 @@ final class CaptureSessionManager {
                 return
             }
             self.focusRequests.removeAll()
+            self.zoomRequests.removeAll()
             self.disableAnalysis()
             self.disableEyeFocus()
             do {
                 let newInput = try AVCaptureDeviceInput(device: device)
                 self.session.beginConfiguration()
                 self.session.removeInput(oldInput)
-                if self.session.canAddInput(newInput) {
+                do {
+                    guard self.session.canAddInput(newInput) else { throw CameraFailure.input }
                     self.session.addInput(newInput)
                     self.input = newInput
                     self.configureDimensions(device)
                     self.snapshot.selectedID = id
-                    // Set the initial crop and reconnect before exposing the new graph.
-                    do {
-                        try self.applyControls(to: device)
-                        try self.applyZoom(zoom, to: device)
-                    } catch {
-                        self.session.removeInput(newInput)
-                        self.session.addInput(oldInput)
-                        self.input = oldInput
-                        self.snapshot.selectedID = oldInput.device.uniqueID
-                        self.configureDimensions(oldInput.device)
-                        self.connectPreview()
+                    try self.applyControls(to: device)
+                    try self.applyZoom(zoom, to: device)
+                } catch {
+                    if self.session.inputs.contains(newInput) { self.session.removeInput(newInput) }
+                    self.input = oldInput
+                    self.snapshot.selectedID = oldInput.device.uniqueID
+                    // Removing an input also detaches its preview connection.
+                    guard self.session.canAddInput(oldInput) else {
                         self.session.commitConfiguration()
-                        throw error
+                        self.session.stopRunning()
+                        self.publish(message: "Camera could not reconnect. Tap Retry camera.")
+                        return
                     }
+                    self.session.addInput(oldInput)
+                    self.configureDimensions(oldInput.device)
                     self.connectPreview()
                     self.session.commitConfiguration()
-                    self.publish()
-                } else {
-                    self.session.addInput(oldInput)
-                    self.session.commitConfiguration()
-                    throw CameraFailure.input
+                    throw error
                 }
+                self.connectPreview()
+                self.session.commitConfiguration()
+                self.publish()
             } catch { self.publish(message: error.localizedDescription) }
         }
     }
@@ -664,11 +637,17 @@ final class CaptureSessionManager {
         }
     }
 
-    private func publishZoomWhenSettled(_ device: AVCaptureDevice, attempts: Int = 0) {
-        guard input?.device === device || dual.inputs.contains(where: { $0.device === device }) else { return }
-        guard device.isRampingVideoZoom, attempts < 40 else { publish(); return }
+    private func publishZoomWhenSettled(_ device: AVCaptureDevice, request: UUID = UUID(), attempts: Int = 0) {
+        let id = device.uniqueID
+        if attempts == 0 { zoomRequests[id] = request }
+        guard zoomRequests[id] == request else { return }
+        guard device.isRampingVideoZoom, attempts < 40 else {
+            zoomRequests[id] = nil
+            publish()
+            return
+        }
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.publishZoomWhenSettled(device, attempts: attempts + 1)
+            self?.publishZoomWhenSettled(device, request: request, attempts: attempts + 1)
         }
     }
 
@@ -687,7 +666,8 @@ final class CaptureSessionManager {
             guard device.uniqueID == deviceID else { return }
             let base = self.snapshot.lenses.first(where: { $0.id == device.uniqueID })?.zoomFactor ?? 1
             guard let target = ZoomLimits.clamp(displayed / base, minimum: Double(device.minAvailableVideoZoomFactor), maximum: Double(device.maxAvailableVideoZoomFactor)),
-                  abs(Double(device.videoZoomFactor) - target) > 0.0001 else { return }
+                  ZoomLimits.needsUpdate(current: Double(device.videoZoomFactor), target: target,
+                                         ramping: device.isRampingVideoZoom) else { return }
             do {
                 try self.applyZoom(target, to: device, animated: animated)
                 self.publishZoomWhenSettled(device)
@@ -726,10 +706,7 @@ final class CaptureSessionManager {
                 self.dual.setOrientation(orientation)
                 self.dual.onProgress = self.onCaptureProgress
                 self.dual.capture(night: night, panorama: panorama) { [weak self] result in
-                    if let self, self.pendingMemoryFallback {
-                        self.pendingMemoryFallback = false
-                        self.setDualEnabled(false, reason: "Memory is low · returned to Single Photo. Your capture can still be saved.")
-                    }
+                    self?.finishMemoryCleanupIfIdle()
                     completion(result)
                 }
                 return
@@ -831,7 +808,7 @@ final class CaptureSessionManager {
             }
             let analyzer = ViewfinderAnalyzer(mode: mode) { [weak self] image, bins in
                 self?.queue.async { [weak self] in
-                    guard let self, self.wantsRunning, self.session.isRunning, self.snapshot.analysisMode == mode, !self.analysisPausedForSmoothing else { return }
+                    guard let self, self.wantsRunning, self.session.isRunning, self.snapshot.analysisMode == mode else { return }
                     self.onAnalysis?(image, bins)
                 }
             }
@@ -839,7 +816,6 @@ final class CaptureSessionManager {
             if self.wantsRunning { self.analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
             self.session.commitConfiguration()
             self.snapshot.analysisMode = mode
-            self.updateAnalysisForPreviewStabilization()
             self.publish()
         }
     }
@@ -849,24 +825,8 @@ final class CaptureSessionManager {
         if session.outputs.contains(analysisOutput) {
             session.beginConfiguration(); session.removeOutput(analysisOutput); session.commitConfiguration()
         }
-        analyzer = nil; analysisPausedForSmoothing = false
+        analyzer = nil
         snapshot.analysisMode = "Off"; onAnalysis?(nil, [])
-    }
-
-    private func updateAnalysisForPreviewStabilization() {
-        let layers = snapshot.dualEnabled ? [preview, secondaryPreview] : [preview]
-        // Read connections directly: a rapid toggle can arrive before their observation updates the snapshot.
-        let stabilized = layers.map { ($0?.connection?.activeVideoStabilizationMode ?? .off) != .off }
-        let paused = CameraStabilizationPolicy.pausesSpatialGuides(mode: snapshot.analysisMode,
-            smoothingRequested: smoothPhotoPreview, previewStabilized: stabilized)
-        guard paused != analysisPausedForSmoothing else { return }
-        analysisPausedForSmoothing = paused
-        if let analyzer {
-            // Detach the delegate to avoid processing frames that cannot be displayed accurately.
-            if paused || !wantsRunning { analysisOutput.setSampleBufferDelegate(nil, queue: nil) }
-            else { analysisOutput.setSampleBufferDelegate(analyzer, queue: analyzer.queue) }
-        }
-        onAnalysis?(nil, [])
     }
 
     func setEyeFocus(_ enabled: Bool) {
@@ -970,7 +930,7 @@ final class CaptureSessionManager {
 
     private func disconnectPreviews() {
         focusRequests.removeAll()
-        previewStabilizationObservations.removeAll()
+        zoomRequests.removeAll()
         for layer in [preview, secondaryPreview].compactMap({ $0 }) {
             if let connection = layer.connection { layer.session?.removeConnection(connection) }
             layer.session = nil
@@ -1003,90 +963,14 @@ final class CaptureSessionManager {
                 connection.isVideoMirrored = false
             }
         }
-        configurePreviewStabilization()
     }
 
-    func setSmoothPhotoPreview(_ enabled: Bool) {
-        queue.async {
-            self.smoothPhotoPreview = enabled
-            self.previewStabilizationPending = true
-            guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.dual.busy else { return }
-            self.configurePreviewStabilization()
-            if self.refreshStabilizationStatus() { self.onMeter?(self.snapshot) }
+    // Leave photo and preview connections at their native defaults. For movies,
+    // let AVFoundation choose the mode supported by the current lens and format.
+    private func useAutomaticStabilization(on connection: AVCaptureConnection) {
+        if connection.isVideoStabilizationSupported && connection.preferredVideoStabilizationMode != .auto {
+            connection.preferredVideoStabilizationMode = .auto
         }
-    }
-
-    private var stabilizationConstrained: Bool {
-        let thermal = ProcessInfo.processInfo.thermalState
-        return ProcessInfo.processInfo.isLowPowerModeEnabled || thermal == .serious || thermal == .critical
-    }
-
-    private func watchStabilization(_ connection: AVCaptureConnection) -> NSKeyValueObservation {
-        connection.observe(\.activeVideoStabilizationMode, options: [.new]) { [weak self] _, _ in
-            self?.queue.async { [weak self] in
-                guard let self else { return }
-                // Read current connections, so a late callback from an old lens cannot win.
-                if self.refreshStabilizationStatus() { self.onMeter?(self.snapshot) }
-            }
-        }
-    }
-
-    private func configureMovieStabilization(_ setting: VideoStabilizationSetting, device: AVCaptureDevice) {
-        snapshot.stabilizationSetting = setting
-        movieStabilizationObservation = nil
-        guard let connection = movie.connection(with: .video) else { return }
-        if connection.isVideoStabilizationSupported {
-            connection.preferredVideoStabilizationMode = CameraStabilizationPolicy.preferred(setting,
-                connectionSupported: true, constrained: stabilizationConstrained,
-                supports: device.activeFormat.isVideoStabilizationModeSupported)
-        }
-        movieStabilizationObservation = watchStabilization(connection)
-    }
-
-    private func configurePreviewStabilization() {
-        previewStabilizationPending = false
-        previewStabilizationObservations.removeAll()
-        // Pause spatial overlays before requesting a potentially cropped preview.
-        updateAnalysisForPreviewStabilization()
-        let sources: [(AVCaptureVideoPreviewLayer?, AVCaptureDeviceInput?)] = [
-            (preview, snapshot.dualEnabled ? dual.inputs.first : input),
-            (secondaryPreview, snapshot.dualEnabled && dual.inputs.count > 1 ? dual.inputs[1] : nil)
-        ]
-        let enabled = snapshot.videoMode ? snapshot.stabilizationSetting != .off : smoothPhotoPreview
-        for (layer, source) in sources {
-            guard let layer, let device = source?.device, layer.session === activeSession,
-                  let connection = layer.connection else { continue }
-            if connection.isVideoStabilizationSupported {
-                // Preview uses only the low-latency, preview-specific algorithm.
-                // Never put a cinematic recording look-ahead buffer on a viewfinder.
-                connection.preferredVideoStabilizationMode = enabled && device.activeFormat.isVideoStabilizationModeSupported(.previewOptimized)
-                    ? .previewOptimized : .off
-            }
-            previewStabilizationObservations.append(watchStabilization(connection))
-        }
-    }
-
-    @discardableResult
-    private func refreshStabilizationStatus() -> Bool {
-        let before = snapshot
-        let connection = snapshot.videoMode ? movie.connection(with: .video) : nil
-        let active = connection?.activeVideoStabilizationMode ?? .off
-        snapshot.stabilized = active != .off
-        snapshot.stabilizationAvailable = connection?.isVideoStabilizationSupported == true
-        snapshot.stabilizationLabel = snapshot.videoMode && !snapshot.stabilizationAvailable
-            ? "Unavailable at this format" : CameraStabilizationPolicy.label(active)
-        let layers = snapshot.dualEnabled ? [preview, secondaryPreview] : [preview]
-        let devices = snapshot.dualEnabled ? dual.inputs.map(\.device) : [input?.device].compactMap { $0 }
-        snapshot.previewStabilized = layers.map { ($0?.connection?.activeVideoStabilizationMode ?? .off) != .off }
-        // Off can take effect after the request; resume guides only once the actual mode is off too.
-        updateAnalysisForPreviewStabilization()
-        snapshot.previewSmoothingAvailable = layers.enumerated().map { index, layer in
-            layer?.connection?.isVideoStabilizationSupported == true && devices.indices.contains(index) &&
-                devices[index].activeFormat.isVideoStabilizationModeSupported(.previewOptimized)
-        }
-        return before.stabilized != snapshot.stabilized || before.stabilizationLabel != snapshot.stabilizationLabel ||
-            before.stabilizationAvailable != snapshot.stabilizationAvailable || before.previewStabilized != snapshot.previewStabilized ||
-            before.previewSmoothingAvailable != snapshot.previewSmoothingAvailable
     }
 
     func setInterfaceOrientation(_ orientation: AVCaptureVideoOrientation, completion: @escaping () -> Void) {
@@ -1134,8 +1018,9 @@ final class CaptureSessionManager {
     }
 
     func setDualEnabled(_ enabled: Bool, reason: String? = nil, mode: DualShotMode? = nil,
-                        resumeSingleCamera: Bool = true, singleLensID: String? = nil) {
+                        resumeSingleCamera: Bool = true, singleLensID: String? = nil, revision: Int? = nil) {
         queue.async {
+            if let revision { self.snapshot.configurationRevision = revision }
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode,
                   !self.dual.busy, enabled != self.snapshot.dualEnabled || (enabled && mode != nil && mode != self.snapshot.dualMode)
             else { self.publish(); return }
@@ -1334,8 +1219,7 @@ final class CaptureSessionManager {
         })
     }
 
-    private func videoFormat(for device: AVCaptureDevice, width: Int32, fps: Int32,
-                             stabilization: VideoStabilizationSetting) -> AVCaptureDevice.Format? {
+    private func videoFormat(for device: AVCaptureDevice, width: Int32, fps: Int32) -> AVCaptureDevice.Format? {
         let matching = device.formats.filter {
             let size = CMVideoFormatDescriptionGetDimensions($0.formatDescription)
             return size.width == width && size.height == width * 9 / 16 &&
@@ -1343,30 +1227,28 @@ final class CaptureSessionManager {
                 $0.videoSupportedFrameRateRanges.contains { $0.minFrameRate <= Double(fps) && $0.maxFrameRate >= Double(fps) }
         }
         let current = matching.firstIndex(where: { $0 === device.activeFormat })
-        guard let index = CameraStabilizationPolicy.preferredFormatIndex(stabilization, count: matching.count, current: current,
-            constrained: stabilizationConstrained, supports: { matching[$0].isVideoStabilizationModeSupported($1) }) else { return nil }
+        guard let index = MovieFormatSelection.preferredIndex(count: matching.count, current: current,
+            supportsAuto: { matching[$0].isVideoStabilizationModeSupported(.auto) }) else { return nil }
         return matching[index]
     }
 
-    func setVideoMode(_ enabled: Bool, width: Int32 = 0, fps: Int32 = 0, stabilization: VideoStabilizationSetting = .automatic,
-                      completion: ((CameraSnapshot) -> Void)? = nil) {
+    func setVideoMode(_ enabled: Bool, width: Int32 = 0, fps: Int32 = 0,
+                      revision: Int) {
         queue.async {
-            defer { completion?(self.snapshot) }
+            self.snapshot.configurationRevision = revision
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.dual.busy, !self.snapshot.dualEnabled,
                   let device = self.input?.device else { self.publish(); return }
             self.recoveryPending = false
             let transitionStarted = ProcessInfo.processInfo.systemUptime
             CameraDiagnostics.shared.record(enabled ? .videoMode : .photoMode)
             defer { CameraDiagnostics.shared.record(.transitionFinished, value: Int((ProcessInfo.processInfo.systemUptime - transitionStarted) * 1000), configuration: self.diagnosticConfiguration) }
-            // Reapplying a format (including a stabilization-only edit) does not
-            // require stopping the preview or rebuilding camera outputs.
+            // Reapplying the same format does not require restarting the preview.
             if enabled && self.snapshot.videoMode,
                let quality = self.snapshot.videoQuality,
                quality.width == width && quality.fps == fps,
-               let preferredFormat = self.videoFormat(for: device, width: width, fps: fps, stabilization: stabilization),
-               preferredFormat === device.activeFormat, self.movie.connection(with: .video) != nil {
-                self.configureMovieStabilization(stabilization, device: device)
-                self.configurePreviewStabilization()
+               let preferredFormat = self.videoFormat(for: device, width: width, fps: fps),
+               preferredFormat === device.activeFormat, let video = self.movie.connection(with: .video) {
+                self.useAutomaticStabilization(on: video)
                 self.publish()
                 return
             }
@@ -1376,6 +1258,7 @@ final class CaptureSessionManager {
                 return
             }
             self.focusRequests.removeAll()
+            self.zoomRequests.removeAll()
             self.disableAnalysis()
             self.disableEyeFocus()
             self.session.stopRunning()
@@ -1386,7 +1269,7 @@ final class CaptureSessionManager {
                     let qualities = self.videoQualities(for: device)
                     guard let quality = VideoQuality.resolve(width: width, fps: fps, from: qualities) else { throw VideoFailure.unsupported }
                     let width = quality.width, fps = quality.fps
-                    guard let format = self.videoFormat(for: device, width: width, fps: fps, stabilization: stabilization) else { throw VideoFailure.unsupported }
+                    guard let format = self.videoFormat(for: device, width: width, fps: fps) else { throw VideoFailure.unsupported }
                     if !self.session.outputs.contains(self.movie) {
                         self.session.sessionPreset = .high
                         guard self.session.canAddOutput(self.movie) else { throw VideoFailure.unsupported }
@@ -1408,10 +1291,9 @@ final class CaptureSessionManager {
                     self.snapshot.videoQualities = qualities
                     self.snapshot.videoQuality = quality
                     self.snapshot.videoLabel = quality.label
-                    self.snapshot.stabilized = false
                     if let connection = self.movie.connection(with: .video) {
                         if connection.isVideoOrientationSupported { connection.videoOrientation = self.interfaceOrientation }
-                        self.configureMovieStabilization(stabilization, device: device)
+                        self.useAutomaticStabilization(on: connection)
                         if self.movie.availableVideoCodecTypes.contains(.hevc) {
                             self.movie.setOutputSettings([AVVideoCodecKey: AVVideoCodecType.hevc], for: connection)
                         }
@@ -1422,8 +1304,6 @@ final class CaptureSessionManager {
                     self.session.sessionPreset = .photo
                     self.configureDimensions(device)
                     self.snapshot.videoMode = false
-                    self.snapshot.stabilized = false
-                    self.movieStabilizationObservation = nil
                 }
             } catch {
                 failure = error
@@ -1466,6 +1346,8 @@ final class CaptureSessionManager {
                 return
             }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
+            // Changing the microphone input can recreate the movie connection.
+            self.useAutomaticStabilization(on: video)
             if video.isVideoOrientationSupported { video.videoOrientation = self.interfaceOrientation }
             self.stopMovieWhenStarted = false
             let processor = MovieCaptureProcessor(started: { [weak self] in
@@ -1618,10 +1500,6 @@ final class CaptureSessionManager {
     }
 
     private func updateMeter() {
-        if previewStabilizationPending && !burstRunning && processor == nil && movieProcessor == nil && !dual.busy {
-            configurePreviewStabilization()
-        }
-        refreshStabilizationStatus()
         let thermal = ProcessInfo.processInfo.thermalState
         snapshot.cooling = thermal == .serious || thermal == .critical
         let activeDevices = snapshot.dualEnabled ? dual.inputs.map(\.device) : [input?.device].compactMap { $0 }

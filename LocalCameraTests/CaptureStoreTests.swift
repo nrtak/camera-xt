@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import AVFoundation
 import UIKit
 import ImageIO
@@ -160,6 +161,7 @@ final class CaptureStoreTests: XCTestCase {
         let encoded = try PropertyListEncoder().encode(CaptureStore.Photo(original, index: 0))
         var legacy = try XCTUnwrap(PropertyListSerialization.propertyList(from: encoded, format: nil) as? [String: Any])
         legacy.removeValue(forKey: "aspectRatio")
+        legacy.removeValue(forKey: "byteCount")
         let data = try PropertyListSerialization.data(fromPropertyList: legacy, format: .binary, options: 0)
         let decoded = try PropertyListDecoder().decode(CaptureStore.Photo.self, from: data)
         XCTAssertEqual(decoded.captured.aspectRatio, .full)
@@ -443,6 +445,24 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(health.attempts, 2)
     }
 
+    func testPreviewRecoveryRearmsAfterSustainedPlayback() {
+        var health = PreviewHealth()
+        for time in 0...19 { _ = health.shouldRestart(previewing: false, eligible: true, now: Double(time)) }
+        XCTAssertEqual(health.attempts, 2)
+        for time in 20...34 { _ = health.shouldRestart(previewing: true, eligible: true, now: Double(time)) }
+        XCTAssertEqual(health.attempts, 2)
+        XCTAssertFalse(health.shouldRestart(previewing: true, eligible: true, now: 35))
+        XCTAssertEqual(health.attempts, 0)
+        for time in 36...39 { XCTAssertFalse(health.shouldRestart(previewing: false, eligible: true, now: Double(time))) }
+        XCTAssertTrue(health.shouldRestart(previewing: false, eligible: true, now: 40))
+    }
+
+    func testZoomCanStopAtTheCurrentValueDuringARamp() {
+        XCTAssertTrue(ZoomLimits.needsUpdate(current: 2, target: 2, ramping: true))
+        XCTAssertFalse(ZoomLimits.needsUpdate(current: 2, target: 2, ramping: false))
+        XCTAssertTrue(ZoomLimits.needsUpdate(current: 2, target: 1, ramping: false))
+    }
+
     func testCaptureLabelsUseActualZoomAndRejectInvalidValues() {
         XCTAssertEqual(CaptureLensLabel.make(name: "Main", base: 1, factor: 2), "Main · 2.00×")
         XCTAssertEqual(CaptureLensLabel.make(name: "Ultra Wide", base: 0.5, factor: 1.5), "Ultra Wide · 0.75×")
@@ -635,77 +655,28 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertTrue(tiny.contains(PreviewGeometry.panelRect(image: tiny, bounds: tiny, preferredHeight: .infinity, sidePanel: true)))
     }
 
-    func testQuickSmoothingHeaderKeepsButtonsReadableOnNarrowPhones() {
-        for width in [CGFloat(320), 375, 390] {
-            XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: width, photo: true, panorama: false))
-        }
-        XCTAssertFalse(CameraChromePolicy.headerNeedsSecondRow(width: 430, photo: true, panorama: false))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 320, photo: true, panorama: true))
-        XCTAssertFalse(CameraChromePolicy.headerNeedsSecondRow(width: 390, photo: true, panorama: true))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 320, photo: false, panorama: false))
-        XCTAssertFalse(CameraChromePolicy.headerNeedsSecondRow(width: 390, photo: false, panorama: false))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 0, photo: true, panorama: false))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: CGFloat.nan, photo: true, panorama: false))
-        XCTAssertEqual(VideoStabilizationSetting.off.next, .automatic)
-        XCTAssertEqual(VideoStabilizationSetting.automatic.next, .smooth)
-        XCTAssertEqual(VideoStabilizationSetting.smooth.next, .off)
+    func testToolbarSkipsRetiredShortcutsWithoutReorderingTheRest() {
+        let saved = "Timer,Stabilizer,Grid,Flash,Grid"
+        XCTAssertEqual(ToolbarItemChoice.restored(from: saved), [.timer, .grid, .flash])
+        XCTAssertTrue(ToolbarItemChoice.restored(from: "Stabilizer").isEmpty)
+        XCTAssertNil(ToolbarItemChoice(rawValue: "Stabilizer"))
     }
 
-    func testQuickSmoothingHeaderReservesSpaceForScaledLabels() {
-        XCTAssertFalse(CameraChromePolicy.headerNeedsSecondRow(width: 430, photo: true, panorama: false, smoothingWidth: 56))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 430, photo: true, panorama: false, smoothingWidth: 80))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 390, photo: false, panorama: false, smoothingWidth: 120))
-        XCTAssertTrue(CameraChromePolicy.headerNeedsSecondRow(width: 430, photo: true, panorama: false, smoothingWidth: .nan))
+    func testDefaultToolbarAndEmptyCustomization() {
+        XCTAssertEqual(ToolbarItemChoice.restored(from: ToolbarItemChoice.initial), [.flash, .format, .timer, .style])
+        XCTAssertTrue(ToolbarItemChoice.restored(from: "").isEmpty)
     }
 
-    func testSpatialGuidesPauseUntilTheUnstabilizedPreviewReturns() {
-        for mode in ["Peaking", "Highlights"] {
-            XCTAssertFalse(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: false, previewStabilized: []))
-            XCTAssertTrue(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: true, previewStabilized: [false]))
-            XCTAssertTrue(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: false, previewStabilized: [true]))
-            XCTAssertTrue(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: true, previewStabilized: [true]))
-            XCTAssertFalse(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: false, previewStabilized: [false]))
-        }
-        for mode in ["Histogram", "Off"] {
-            XCTAssertFalse(CameraStabilizationPolicy.pausesSpatialGuides(mode: mode, smoothingRequested: true, previewStabilized: [true]))
-        }
+    func testRecordingPrefersAutomaticSupportWithinTheSelectedPreset() {
+        XCTAssertEqual(MovieFormatSelection.preferredIndex(count: 3, current: 0) { $0 > 0 }, 1)
+        XCTAssertEqual(MovieFormatSelection.preferredIndex(count: 3, current: 2) { $0 > 0 }, 2)
     }
 
-    func testStabilizationSelectionFallsBackWithoutInventingSupport() {
-        let choose: (VideoStabilizationSetting, Bool, Bool, [AVCaptureVideoStabilizationMode]) -> AVCaptureVideoStabilizationMode = { setting, supported, constrained, modes in
-            CameraStabilizationPolicy.preferred(setting, connectionSupported: supported, constrained: constrained, supports: modes.contains)
-        }
-        XCTAssertEqual(choose(.off, true, false, [.standard, .cinematic]), .off)
-        XCTAssertEqual(choose(.automatic, true, false, []), .auto)
-        XCTAssertEqual(choose(.smooth, false, false, [.cinematicExtended]), .off)
-        XCTAssertEqual(choose(.smooth, true, false, []), .off)
-        XCTAssertEqual(choose(.smooth, true, false, [.standard]), .standard)
-        XCTAssertEqual(choose(.smooth, true, false, [.standard, .cinematic]), .cinematic)
-        XCTAssertEqual(choose(.smooth, true, false, [.standard, .cinematicExtended]), .cinematicExtended)
-        XCTAssertEqual(choose(.smooth, true, true, [.standard, .cinematicExtended]), .standard)
-        XCTAssertEqual(choose(.smooth, true, true, [.cinematicExtended]), .off)
-        if #available(iOS 18.0, *) {
-            XCTAssertEqual(choose(.smooth, true, false, [.cinematicExtendedEnhanced, .cinematicExtended]), .cinematicExtendedEnhanced)
-        }
-        XCTAssertEqual(VideoStabilizationSetting.restored(nil, legacyEnabled: true), .automatic)
-        XCTAssertEqual(VideoStabilizationSetting.restored(nil, legacyEnabled: false), .off)
-        XCTAssertEqual(VideoStabilizationSetting.restored("Smooth", legacyEnabled: false), .smooth)
-        XCTAssertEqual(VideoStabilizationSetting.restored("Unknown", legacyEnabled: true), .automatic)
-    }
-
-    func testStabilizationFormatSelectionKeepsTheCurrentFormatWhenEquallyCapable() {
-        let modes: [[AVCaptureVideoStabilizationMode]] = [[.standard], [.standard, .cinematicExtended], [.standard, .cinematicExtended]]
-        let choose: (VideoStabilizationSetting, Int?, Bool) -> Int? = { setting, current, constrained in
-            CameraStabilizationPolicy.preferredFormatIndex(setting, count: modes.count, current: current,
-                constrained: constrained, supports: { modes[$0].contains($1) })
-        }
-        XCTAssertEqual(choose(.smooth, 0, false), 1, "Use a more capable format at the same recording preset")
-        XCTAssertEqual(choose(.smooth, 2, false), 2, "Do not restart when the current format is equally capable")
-        XCTAssertEqual(choose(.automatic, 0, false), 0)
-        XCTAssertEqual(choose(.off, 2, false), 2)
-        XCTAssertEqual(choose(.smooth, 0, true), 0, "Warm / Low Power starts prefer Standard")
-        XCTAssertEqual(choose(.smooth, 99, false), 1)
-        XCTAssertNil(CameraStabilizationPolicy.preferredFormatIndex(.smooth, count: 0, current: nil, supports: { _, _ in true }))
+    func testRecordingCanKeepThePresetWithoutStabilizationSupport() {
+        XCTAssertEqual(MovieFormatSelection.preferredIndex(count: 3, current: 2) { _ in false }, 2)
+        XCTAssertEqual(MovieFormatSelection.preferredIndex(count: 3, current: 9) { _ in false }, 0)
+        XCTAssertEqual(MovieFormatSelection.preferredIndex(count: 3, current: nil) { _ in false }, 0)
+        XCTAssertNil(MovieFormatSelection.preferredIndex(count: 0, current: nil) { _ in true })
     }
 
     func testVideoQualityPrefersResolutionThenFrameRate() {
@@ -790,6 +761,67 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertTrue(actions.isEmpty)
         waiters.finish(revision: 2, applied: true)
         XCTAssertEqual(actions, ["new"])
+    }
+
+    @MainActor
+    func testDeferredShutterCoalescesTapsAndRecoversAfterRejection() throws {
+        let actions = DeferredCameraActions()
+        var shots = 0
+        let first = try XCTUnwrap(actions.prepare(shutter: true) { shots += 1 })
+        XCTAssertNil(actions.prepare(shutter: true) { shots += 1 })
+        first(false)
+        XCTAssertEqual(shots, 0)
+        let next = try XCTUnwrap(actions.prepare(shutter: true) { shots += 1 })
+        next(true)
+        XCTAssertEqual(shots, 1)
+    }
+
+    @MainActor
+    func testCameraSwitchInvalidatesWaitingFocusAndShutter() throws {
+        let actions = DeferredCameraActions()
+        var events: [String] = []
+        let focus = try XCTUnwrap(actions.prepare(shutter: false) { events.append("old focus") })
+        let shutter = try XCTUnwrap(actions.prepare(shutter: true) { events.append("old shutter") })
+        actions.cancel()
+        let next = try XCTUnwrap(actions.prepare(shutter: true) { events.append("new shutter") })
+        focus(true)
+        shutter(true)
+        XCTAssertNil(actions.prepare(shutter: true) { events.append("duplicate") })
+        next(true)
+        XCTAssertEqual(events, ["new shutter"])
+    }
+
+    @MainActor
+    func testOldPreviewReportsCannotReplaceTheNewMode() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        model.selectMode(.video)
+        // With no device configured the engine rejects video but still acknowledges the request.
+        for _ in 0..<200 where model.configuring { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertFalse(model.configuring)
+        XCTAssertNil(model.preparingMode)
+        XCTAssertEqual(model.camera.configurationRevision, 1)
+        var old = CameraSnapshot()
+        old.dualEnabled = true
+        old.flashAvailable = true
+        let updated = expectation(description: "Current meter received")
+        var receivedStaleReport = false
+        let observation = model.$camera.sink { snapshot in
+            if snapshot.dualEnabled || snapshot.flashAvailable { receivedStaleReport = true }
+            if snapshot.exposureLabel == "New meter" { updated.fulfill() }
+        }
+        model.engine.onChange?(old)
+        model.engine.onMeter?(old)
+        var current = model.camera
+        current.exposureLabel = "New meter"
+        current.flashAvailable = false
+        model.engine.onMeter?(current)
+        await fulfillment(of: [updated], timeout: 2)
+        observation.cancel()
+        XCTAssertFalse(receivedStaleReport)
+        XCTAssertFalse(model.camera.dualEnabled)
+        XCTAssertEqual(model.camera.configurationRevision, 1)
+        XCTAssertFalse(model.camera.flashAvailable)
     }
 
     @MainActor
@@ -1060,12 +1092,11 @@ final class CaptureStoreTests: XCTestCase {
     func testPanoramaPreferencesRoundTripAndOlderSettingsDecode() throws {
         var setup = SavedCameraSetup(lensID: nil, video: false, dual: true, dualMode: "Fast",
             style: "Auto", controls: CameraControls(), bias: 0, dualBrightness: [0, 0], zooms: [],
-            timer: 0, burst: false, videoWidth: 1920, videoFPS: 30, stabilization: true,
+            timer: 0, burst: false, videoWidth: 1920, videoFPS: 30,
             depth: false, eye: false, analysis: "Off", exposurePointOnly: false)
         setup.panorama = true; setup.panoramaMethod = "Stitch"; setup.panoramaDirection = "Left"
         setup.longExposureStyle = LongExposureStyle.trails.rawValue; setup.longExposureSeconds = 120
         setup.photoAspect = PhotoAspectRatio.wide.rawValue
-        setup.videoStabilization = VideoStabilizationSetting.smooth.rawValue
         let data = try JSONEncoder().encode(setup)
         let restored = try JSONDecoder().decode(SavedCameraSetup.self, from: data)
         XCTAssertEqual(restored.restoredDualMode, .fast)
@@ -1080,13 +1111,18 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertEqual(restored.longExposureStyle, LongExposureStyle.trails.rawValue)
         XCTAssertEqual(restored.longExposureSeconds, 120)
         XCTAssertEqual(restored.photoAspect, PhotoAspectRatio.wide.rawValue)
-        XCTAssertEqual(restored.videoStabilization, VideoStabilizationSetting.smooth.rawValue)
         XCTAssertEqual(restored, setup)
         var changed = restored; changed.longExposureSeconds = 300
         XCTAssertNotEqual(changed, setup, "Preference comparisons must notice duration edits")
         changed = restored; changed.controls.iso += 1
         XCTAssertNotEqual(changed, setup, "Preference comparisons must notice manual control edits")
         var old = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertNil(old["stabilization"])
+        XCTAssertNil(old["videoStabilization"])
+        old["stabilization"] = false
+        old["videoStabilization"] = "Smooth"
+        let migrated = try JSONDecoder().decode(SavedCameraSetup.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(migrated, setup)
         for key in ["panorama", "panoramaMethod", "panoramaDirection", "longExposureStyle", "longExposureSeconds", "photoAspect", "videoStabilization"] { old.removeValue(forKey: key) }
         old["style"] = "Panorama"
         let legacy = try JSONDecoder().decode(SavedCameraSetup.self, from: JSONSerialization.data(withJSONObject: old))
@@ -1094,7 +1130,6 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertNil(legacy.longExposureStyle)
         XCTAssertNil(legacy.longExposureSeconds)
         XCTAssertNil(legacy.photoAspect)
-        XCTAssertNil(legacy.videoStabilization)
         XCTAssertEqual(legacy.style, "Panorama")
     }
 
@@ -1638,6 +1673,35 @@ final class CaptureStoreTests: XCTestCase {
         }
         let pending = try await store.load("pending.plist")
         XCTAssertEqual(pending?.photos.first?.data, Data([1, 2, 3]))
+    }
+
+    func testShortenedCompanionCannotBeRestoredAsACompletePair() async throws {
+        let store = CaptureStore(root: root)
+        var pair = photo()
+        pair.companions = [photo("Ultra Wide", bytes: [4, 5, 6])]
+        try await store.stage(pair)
+        let record = try await store.load("pending.plist", includingPhotos: false)
+        let name = try XCTUnwrap(record?.photos.last?.fileName)
+        let file = root.appendingPathComponent(name)
+        try Data([4]).write(to: file)
+        do { _ = try await store.load("pending.plist"); XCTFail("Accepted partial pair") } catch { }
+        try Data([4, 5, 6]).write(to: file)
+        let repaired = try await store.load("pending.plist")
+        XCTAssertEqual(repaired?.captured?.companions.first?.data, Data([4, 5, 6]))
+        XCTAssertEqual(repaired?.captureID, record?.captureID)
+    }
+
+    func testShortenedMovieCannotReplaceItsOwnExpectedSizeOnRetry() async throws {
+        let store = CaptureStore(root: root)
+        let source = root.appendingPathComponent("source.mov")
+        try Data([1, 2, 3]).write(to: source)
+        let movie = try await store.stageVideo(source)
+        try Data([1]).write(to: movie)
+        do { _ = try await store.videoURL(); XCTFail("Restored a partial movie") } catch { }
+        do { _ = try await store.stageVideo(movie); XCTFail("Re-staged a partial movie") } catch { }
+        let record = try await store.load("pending.plist", includingPhotos: false)
+        XCTAssertEqual(record?.videoByteCount, 3)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: movie.path))
     }
 
     func testUnreadableJournalAndTruncatedPhotoRemainForRecovery() async throws {

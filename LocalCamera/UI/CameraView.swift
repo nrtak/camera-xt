@@ -57,7 +57,6 @@ struct CameraView: View {
     @AppStorage("camera.showQuickControls") private var showQuickControls = true
     @AppStorage("camera.adaptiveLayout") private var adaptiveLayout = true
     @AppStorage("camera.sceneHints") private var sceneHints = true
-    @AppStorage("camera.smoothPhotoPreview") private var smoothPhotoPreview = false
     @AppStorage("camera.rememberSetup") private var rememberSetup = true
     @AppStorage("camera.toolbarItems") private var toolbarItems = ToolbarItemChoice.initial
     @AppStorage("camera.pin1") private var pin1 = "Exposure"
@@ -273,7 +272,7 @@ struct CameraView: View {
                     .allowsHitTesting(!panelOpen)
                     .accessibilityHidden(panelOpen)
                 } else {
-                    GuidedCameraPreview(guides: model.guides, engine: model.engine, onFocus: model.focus, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: model.canConfigure && !panelOpen, showsFocusFeedback: model.canConfigure && !panelOpen, focusState: model.camera.focusStates.first ?? "Auto focus", exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && !panelOpen, hidesGuides: panelOpen || spatialGuidesPaused, onImageFrame: { localImageFrame = $0 }, controlStripHeight: overlaidFooterHeight, topControlStripHeight: (separateControlBands ? 0 : headerHeight) + (brightnessTarget == -1 ? inlineBrightnessHeight : 0), focusExclusionRects: [zoomControlsFrame.offsetBy(dx: 0, dy: -previewTopInset)])
+                    GuidedCameraPreview(guides: model.guides, engine: model.engine, onFocus: model.focus, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: model.canConfigure && !panelOpen, showsFocusFeedback: model.canConfigure && !panelOpen, focusState: model.camera.focusStates.first ?? "Auto focus", exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && !panelOpen, hidesGuides: panelOpen, onImageFrame: { localImageFrame = $0 }, controlStripHeight: overlaidFooterHeight, topControlStripHeight: (separateControlBands ? 0 : headerHeight) + (brightnessTarget == -1 ? inlineBrightnessHeight : 0), focusExclusionRects: [zoomControlsFrame.offsetBy(dx: 0, dy: -previewTopInset)])
                         .accessibilityLabel("Camera viewfinder")
                         .simultaneousGesture(zoomGesture(nil))
                         .allowsHitTesting(!panelOpen)
@@ -436,7 +435,6 @@ struct CameraView: View {
 
     private func cameraInteraction(landscape: Bool) -> some View {
         cameraLensInteraction(landscape: landscape)
-        .onChange(of: smoothPhotoPreview) { _, enabled in model.engine.setSmoothPhotoPreview(enabled) }
         .onChange(of: model.sceneAdvice) { _, _ in dismissedSceneAdvice = nil }
         .onChange(of: model.message) { _, _ in dismissedStatus = nil }
         .onChange(of: model.modeAdvice) { _, _ in dismissedModeAdvice = nil }
@@ -477,7 +475,6 @@ struct CameraView: View {
         .tint(selection)
         .preferredColorScheme(.dark)
         .task {
-            model.engine.setSmoothPhotoPreview(smoothPhotoPreview)
             model.setActive(scenePhase == .active)
         }
         .onChange(of: scenePhase) {
@@ -898,73 +895,6 @@ struct CameraView: View {
         }
     }
 
-    private var spatialGuidesPaused: Bool {
-        CameraStabilizationPolicy.pausesSpatialGuides(mode: model.camera.analysisMode,
-            smoothingRequested: smoothPhotoPreview, previewStabilized: model.camera.previewStabilized)
-    }
-
-    private var smoothingLimited: Bool {
-        guard model.mode == .video else { return smoothPhotoPreview && !smoothingActive }
-        return model.videoStabilization != .off && (!model.camera.stabilized ||
-            (model.videoStabilization == .smooth && !model.camera.stabilizationLabel.hasPrefix("High")))
-    }
-
-    private var smoothingActive: Bool {
-        model.mode == .video ? model.camera.stabilized : model.camera.previewStabilized.contains(true)
-    }
-
-    private var smoothingState: String {
-        // The selected video mode stays visible even when the current format cannot use it.
-        if model.mode == .video { return model.videoStabilization.displayName }
-        if smoothingActive {
-            return model.camera.previewStabilized.allSatisfy { $0 } ? "On" : "Partial"
-        }
-        return smoothPhotoPreview ? "Limited" : "Off"
-    }
-
-    private var stabilizationValue: String {
-        model.mode == .video && smoothingLimited ? "\(smoothingState) · Limited" : smoothingState
-    }
-
-    private var stabilizationTitle: String { model.mode == .video ? "Video stabilizer" : "Preview stabilizer" }
-
-    private var smoothingExplanation: String {
-        if model.mode == .video {
-            return "Stabilize Video reduces shake in recordings. Selected \(smoothingState). Active: \(model.camera.stabilizationLabel). High may crop more and add delay."
-        }
-        return "Preview stabilization reduces shake in the live view. \(smoothingActive ? "The preview may crop. Saved photos keep their selected framing." : smoothPhotoPreview ? "Unavailable in this camera setup." : "Tap to turn it on.")"
-    }
-
-    private var smoothingControl: some View {
-        Button {
-            guard model.canConfigure && !panelOpen else { return }
-            dismissControlHint()
-            if model.mode == .video { model.cycleVideoStabilization() }
-            else { smoothPhotoPreview.toggle() }
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: "viewfinder")
-                    .accessibilityHidden(true)
-                if !(portraitDeck && model.mode == .photo && viewport.width < 380) {
-                    Text("Stabilizer").fontWeight(.semibold)
-                }
-                Text(stabilizationValue)
-                    .font(textSize.isAccessibilitySize ? .body : .caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .font(textSize.isAccessibilitySize ? .body : .caption)
-            .padding(.horizontal, 9).padding(.vertical, 6)
-            .foregroundStyle(smoothingActive ? selection : .white)
-            .background(smoothingActive ? selection.opacity(0.16) : Color.white.opacity(0.10), in: Capsule())
-            .frame(minHeight: 44)
-            .contentShape(Rectangle())
-        }.buttonStyle(hintStyle(smoothingExplanation))
-            .accessibilityLabel(stabilizationTitle)
-            .accessibilityValue(model.mode == .video ? "\(smoothingState)\(smoothingLimited ? ", limited" : ""), active: \(model.camera.stabilizationLabel)" : smoothingState)
-            .accessibilityHint(model.mode == .video ? "Cycles recording stabilization through Off, Auto, and High. Hold for details." : "Steadies the live preview. The preview may crop. Saved photos keep their framing. Hold for details.")
-            .disabled(!model.canConfigure || panelOpen)
-    }
-
     private var settingsControl: some View {
         Button { openTool() } label: {
             Image(systemName: "line.3.horizontal").font(.system(size: 19, weight: .medium))
@@ -1025,9 +955,7 @@ struct CameraView: View {
     }
 
     private var selectedToolbarItems: [ToolbarItemChoice] {
-        var seen = Set<ToolbarItemChoice>()
-        return toolbarItems.split(separator: ",").compactMap { ToolbarItemChoice(rawValue: String($0)) }
-            .filter { seen.insert($0).inserted }
+        ToolbarItemChoice.restored(from: toolbarItems)
     }
 
     private func saveToolbar(_ items: [ToolbarItemChoice]) {
@@ -1043,7 +971,6 @@ struct CameraView: View {
             if model.mode == .photo && !model.panoramaRunning { timerControl }
         case .style:
             if model.mode == .photo && !model.panoramaSelected { shotStyleControl }
-        case .stabilizer: smoothingControl
         case .exposure:
             Button { openTool(.exposure) } label: {
                 headerValueLabel("Exposure", value: exposureValue, icon: "sun.max")
@@ -1831,15 +1758,6 @@ struct CameraView: View {
             Toggle(isOn: $showsGrid) {
                 shootingTile("Framing grid", icon: "square.split.3x3", value: showsGrid ? "On" : "Off")
             }.toggleStyle(.button)
-            if model.mode == .video {
-                Button(action: model.cycleVideoStabilization) {
-                    shootingTile("Video stabilization", icon: "viewfinder", value: stabilizationValue)
-                }.disabled(!model.canConfigure)
-            } else {
-                Toggle(isOn: $smoothPhotoPreview) {
-                    shootingTile("Preview stabilization", icon: "viewfinder", value: smoothingState)
-                }.toggleStyle(.button).disabled(!model.canConfigure)
-            }
         }.buttonStyle(.plain)
     }
 
@@ -1876,12 +1794,11 @@ struct CameraView: View {
                     }.disabled(!model.canConfigure)
                     CameraSettingsSection("Framing") {
                         framingTiles
-                        if showHelp { Text(smoothingExplanation).font(.footnote).foregroundStyle(.secondary) }
                         if model.mode == .photo {
                             settingsLink(focusPageTitle, icon: "viewfinder") { toolPath.append(.focus) }
                         }
                         if model.mode == .photo && !model.camera.dualEnabled {
-                            settingsLink("Guides", icon: "waveform.path", value: model.camera.analysisMode + (spatialGuidesPaused ? " · Paused" : "")) { toolPath.append(.guides) }
+                            settingsLink("Guides", icon: "waveform.path", value: model.camera.analysisMode) { toolPath.append(.guides) }
                         }
                     }
                     if model.mode == .photo {
@@ -1962,10 +1879,6 @@ struct CameraView: View {
                         Text("Highlights").tag("Highlights"); Text("Histogram").tag("Histogram")
                     }.pickerStyle(.segmented).disabled(!model.canConfigure || model.camera.dualEnabled || model.mode == .video)
                     Text(model.camera.dualEnabled || model.mode == .video ? "Guides need single-camera Photo mode. Switch to Photo and turn off Dual Shot." : "Peaking marks strong edges; highlights mark near-white preview areas. These are approximate guides, not a guarantee of focus or clipping in the saved photo.").font(.footnote)
-                    if spatialGuidesPaused {
-                        Text("\(model.camera.analysisMode) is paused. Turn off preview stabilization to use it, or choose Histogram.").font(.footnote)
-                    }
-                    Text("Peaking and highlight guides pause while preview stabilization is on. Histogram remains available.").font(.footnote)
                     Text("Use one guide at a time. Guides turn off eye focus. If your iPhone gets too warm, both turn off. Guides stay out of saved photos.").font(.footnote)
                 }
             case .exposure, .color, .manualFocus:
@@ -2210,10 +2123,17 @@ struct CameraView: View {
     }
 }
 
-private enum ToolbarItemChoice: String, CaseIterable {
+enum ToolbarItemChoice: String, CaseIterable {
     case flash = "Flash", format = "Format", timer = "Timer", style = "Shot style"
-    case stabilizer = "Stabilizer", exposure = "Exposure", grid = "Grid"
-    static let initial = [Self.flash, .format, .timer, .style, .stabilizer].map(\.rawValue).joined(separator: ",")
+    case exposure = "Exposure", grid = "Grid"
+    static let initial = [Self.flash, .format, .timer, .style].map(\.rawValue).joined(separator: ",")
+
+    static func restored(from stored: String) -> [Self] {
+        // Older layouts may include shortcuts that no longer exist.
+        var seen = Set<Self>()
+        return stored.split(separator: ",").compactMap { Self(rawValue: String($0)) }
+            .filter { seen.insert($0).inserted }
+    }
 }
 
 private enum CameraToolPage: String, Hashable {
@@ -2354,17 +2274,6 @@ private struct VideoQualityControls: View {
                     ForEach(rates) { quality in Text("\(quality.fps) fps").tag(quality.fps) }
                 } label: { Label("Frame rate", systemImage: "film") }
                     .pickerStyle(.menu).frame(minHeight: 48).disabled(rates.isEmpty)
-            }
-            CameraSettingsSection("Stability") {
-                Picker(selection: Binding(get: { model.videoStabilization }, set: {
-                    model.videoStabilization = $0; model.applyVideoSettings()
-                })) {
-                    ForEach(VideoStabilizationSetting.allCases, id: \.self) { Text($0.displayName).tag($0) }
-                } label: { Label("Stabilize Video", systemImage: "viewfinder") }
-                    .pickerStyle(.menu).frame(minHeight: 48)
-                LabeledContent("Active", value: model.camera.stabilizationLabel).font(.caption)
-                Text("High can crop more of the recorded video and add delay. Stabilization may decrease when the phone is warm or in Low Power Mode.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
             Text("Video zoom stays on the selected lens. To use another lens, choose it in Photo, then switch to Video.")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -2523,7 +2432,7 @@ private struct CameraDesignScreen: Identifiable {
     static let all: [CameraDesignScreen] = [
         .init(id: 0, title: "Photo", note: "Visual target. The working camera supports basic still capture; the format, resolution and HDR values here are examples.", rect: CGRect(x: 24, y: 5, width: 286, height: 535)),
         .init(id: 1, title: "Video", note: "Visual target. The working camera now records video; this mockup illustrates additional controls and layout ideas.", rect: CGRect(x: 329, y: 5, width: 281, height: 535)),
-        .init(id: 2, title: "Action", note: "Proposed action mode. Subject tracking and enhanced stabilization are not implemented.", rect: CGRect(x: 618, y: 5, width: 278, height: 535)),
+        .init(id: 2, title: "Action", note: "Proposed action mode. Subject tracking is not implemented.", rect: CGRect(x: 618, y: 5, width: 278, height: 535)),
         .init(id: 3, title: "Night", note: "Proposed night mode. Long-exposure processing and RAW controls are not implemented.", rect: CGRect(x: 904, y: 5, width: 274, height: 535)),
         .init(id: 4, title: "Portrait", note: "Proposed portrait mode. Depth effects and lighting controls are not implemented.", rect: CGRect(x: 1188, y: 5, width: 244, height: 535)),
         .init(id: 5, title: "Photo Controls", note: "Proposed photo control drawer. This reference includes future controls beyond the current grid toggle.", rect: CGRect(x: 22, y: 573, width: 286, height: 476)),
