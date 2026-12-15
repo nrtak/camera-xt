@@ -663,8 +663,36 @@ final class CaptureStoreTests: XCTestCase {
     }
 
     func testDefaultToolbarAndEmptyCustomization() {
-        XCTAssertEqual(ToolbarItemChoice.restored(from: ToolbarItemChoice.initial), [.flash, .format, .timer, .style])
+        XCTAssertEqual(ToolbarItemChoice.restored(from: ToolbarItemChoice.initial), [.flash, .format, .timer, .exposure])
         XCTAssertTrue(ToolbarItemChoice.restored(from: "").isEmpty)
+    }
+
+    func testQuickControlsUseTheCurrentModeAndToolbar() {
+        let toolbar = ToolbarItemChoice.restored(from: ToolbarItemChoice.initial)
+        XCTAssertEqual(ToolbarItemChoice.restored(from: "Flash,Format,Timer,Shot style"), [.flash, .format, .timer, .style])
+        let photo = CameraQuickItem.items(video: false, panorama: false, dual: false, depth: true,
+            whiteBalance: true, flash: true, toolbar: toolbar)
+        XCTAssertEqual(photo, [.night, .action, .bestShot, .grid, .focus, .exposure, .color, .depth, .longExposure])
+        let unpinned = CameraQuickItem.items(video: false, panorama: false, dual: false, depth: false,
+            whiteBalance: false, flash: true, toolbar: [])
+        XCTAssertEqual(unpinned, [.night, .action, .bestShot, .grid, .focus, .exposure, .longExposure, .flash, .timer, .framing])
+        let dual = CameraQuickItem.items(video: false, panorama: false, dual: true, depth: true,
+            whiteBalance: true, flash: true, toolbar: toolbar)
+        XCTAssertEqual(dual, [.night, .style, .layout, .grid, .focus, .exposure])
+        let pano = CameraQuickItem.items(video: false, panorama: true, dual: true, depth: true,
+            whiteBalance: true, flash: true, toolbar: [])
+        XCTAssertEqual(pano, [.panorama, .timer, .grid, .exposure, .focus, .layout])
+        let video = CameraQuickItem.items(video: true, panorama: false, dual: false, depth: true,
+            whiteBalance: true, flash: true, toolbar: [])
+        XCTAssertEqual(video, [.video, .exposure, .color, .grid, .focus])
+    }
+
+    func testQuickControlsRequireADeliberateUpwardSwipe() {
+        XCTAssertTrue(CameraChromePolicy.isUpwardSwipe(CGSize(width: 6, height: -45)))
+        XCTAssertFalse(CameraChromePolicy.isUpwardSwipe(CGSize(width: 45, height: -30)))
+        XCTAssertFalse(CameraChromePolicy.isUpwardSwipe(CGSize(width: 0, height: -27)))
+        XCTAssertFalse(CameraChromePolicy.isUpwardSwipe(CGSize(width: 0, height: 45)))
+        XCTAssertFalse(CameraChromePolicy.isUpwardSwipe(CGSize(width: 0, height: -CGFloat.infinity)))
     }
 
     func testRecordingPrefersAutomaticSupportWithinTheSelectedPreset() {

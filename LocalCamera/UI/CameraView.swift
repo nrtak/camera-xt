@@ -78,7 +78,7 @@ struct CameraView: View {
     @State private var pinchStart: Double?
     @State private var pinchDeviceID: String?
     @AppStorage("camera.dualLayout") private var dualLayout = 0
-    @AppStorage("camera.dualCorner") private var dualCorner = 3
+    @AppStorage("camera.dualCorner") private var dualCorner = 1
     @AppStorage("camera.dualPositionX") private var companionX = -1.0
     @AppStorage("camera.dualPositionY") private var companionY = -1.0
     @AppStorage("camera.dualScale") private var companionScale = 0.38
@@ -152,6 +152,14 @@ struct CameraView: View {
                                                position: companionPosition, translation: translation)
     }
     private var headerHeight: CGFloat { controlsCollapsed ? 0 : measuredHeaderHeight }
+    private var quickPanelVisible: Bool {
+        showsCaptureInfo && toolPath.isEmpty && !showsRecent && !model.reviewingBurst && !textSize.isAccessibilitySize
+    }
+    // The compact drawer shares the toolbar. Full-screen and landscape drawers
+    // must include any controls that would otherwise disappear with the header.
+    private var showsQuickToolbar: Bool {
+        portraitDeck && quickPanelVisible && viewport.height > toolPanelHeight + headerHeight + 20
+    }
     private var chromeVisible: Bool { !panelOpen && !controlsCollapsed }
     private var canCollapseControls: Bool { !panelOpen && !(model.panoramaRunning && model.panoramaMethod == .stitch) }
     private var panoramaStatusVisible: Bool {
@@ -272,7 +280,7 @@ struct CameraView: View {
                     .allowsHitTesting(!panelOpen)
                     .accessibilityHidden(panelOpen)
                 } else {
-                    GuidedCameraPreview(guides: model.guides, engine: model.engine, onFocus: model.focus, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: model.canConfigure && !panelOpen, showsFocusFeedback: model.canConfigure && !panelOpen, focusState: model.camera.focusStates.first ?? "Auto focus", exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && !panelOpen, hidesGuides: panelOpen, onImageFrame: { localImageFrame = $0 }, controlStripHeight: overlaidFooterHeight, topControlStripHeight: (separateControlBands ? 0 : headerHeight) + (brightnessTarget == -1 ? inlineBrightnessHeight : 0), focusExclusionRects: [zoomControlsFrame.offsetBy(dx: 0, dy: -previewTopInset)])
+                    GuidedCameraPreview(guides: model.guides, engine: model.engine, onFocus: model.focus, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: model.canConfigure && !panelOpen, showsFocusFeedback: model.canConfigure && !panelOpen, focusState: model.camera.focusStates.first ?? "Auto focus", exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && (!panelOpen || quickPanelVisible), hidesGuides: panelOpen, onImageFrame: { localImageFrame = $0 }, controlStripHeight: overlaidFooterHeight, topControlStripHeight: (separateControlBands ? 0 : headerHeight) + (brightnessTarget == -1 ? inlineBrightnessHeight : 0), focusExclusionRects: [zoomControlsFrame.offsetBy(dx: 0, dy: -previewTopInset)])
                         .accessibilityLabel("Camera viewfinder")
                         .simultaneousGesture(zoomGesture(nil))
                         .allowsHitTesting(!panelOpen)
@@ -312,7 +320,7 @@ struct CameraView: View {
                     let bounds = CGRect(origin: .zero, size: geometry.size)
                     let panel = PreviewGeometry.panelRect(image: bounds, bounds: bounds, preferredHeight: toolPanelHeight,
                         sidePanel: landscape && !textSize.isAccessibilitySize && showsCaptureInfo)
-                    Color.black.opacity(adjustingLiveImage ? 0 : 0.25).contentShape(Rectangle()).onTapGesture {
+                    Color.black.opacity(adjustingLiveImage || quickPanelVisible ? 0 : 0.25).contentShape(Rectangle()).onTapGesture {
                         if !model.reviewingBurst { showsCaptureInfo = false; showsRecent = false }
                     }.accessibilityHidden(true)
                     Group {
@@ -358,7 +366,7 @@ struct CameraView: View {
             }
         }
         .overlay(alignment: .top) {
-            if chromeVisible {
+            if chromeVisible || showsQuickToolbar {
                 captureHUD
                     .background {
                         if separateControlBands { Color.black.ignoresSafeArea(edges: .top).allowsHitTesting(false) }
@@ -394,11 +402,16 @@ struct CameraView: View {
     private func cameraCaptureChanges(landscape: Bool) -> some View {
         cameraLayoutPreferences(landscape: landscape)
         .onChange(of: model.camera.dualEnabled) { _, _ in
+            if showsCaptureInfo { toolPath = [] }
             expandedCompanion = false
             selectedDualIndex = enlargedDualIndex ?? 0
             dismissControlHint(); showsZoom = false; zoomDismissTask?.cancel(); closeBrightness(); pinchStart = nil; pinchDeviceID = nil }
-        .onChange(of: model.mode) { _, _ in dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
-        .onChange(of: model.panoramaSelected) { _, _ in dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
+        .onChange(of: model.mode) { _, _ in
+            if showsCaptureInfo { toolPath = [] }
+            dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
+        .onChange(of: model.panoramaSelected) { _, _ in
+            if showsCaptureInfo { toolPath = [] }
+            dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
         .onChange(of: model.effectivePhotoAspect) { _, _ in
             dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel()
             pinchStart = nil; pinchDeviceID = nil
@@ -511,7 +524,7 @@ struct CameraView: View {
             }, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: !panelOpen && model.canConfigure, secondary: index == 1,
                 showsFocusFeedback: !panelOpen && model.canConfigure && (model.exposurePointOnly || (model.camera.dualFocusSupported.indices.contains(index) && model.camera.dualFocusSupported[index])),
                 focusState: model.camera.focusStates.indices.contains(index) ? model.camera.focusStates[index] : "Auto focus",
-                exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && !panelOpen,
+                exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && (!panelOpen || quickPanelVisible),
                 onImageFrame: { dualImageFrames[index] = $0 }, controlStripHeight: bottomInset,
                 topControlStripHeight: topInset, focusExclusionRects: [controls])
                 .background(.black)
@@ -705,6 +718,8 @@ struct CameraView: View {
     }
 
     private func openTool(_ page: CameraToolPage? = nil) {
+        guard model.canConfigure, !model.panoramaRunning else { return }
+        dismissControlHint()
         closeBrightness()
         showsZoom = false
         zoomDismissTask?.cancel()
@@ -837,36 +852,27 @@ struct CameraView: View {
             .disabled(!model.canConfigure)
     }
 
-    private var cameraArrangementPicker: some View {
-        Picker("Cameras", selection: Binding(get: { model.cameraArrangement }, set: model.chooseArrangement)) {
-            ForEach(CameraArrangement.allCases, id: \.self) { choice in
-                Label(choice.rawValue, systemImage: choice.symbol).tag(choice).disabled(!model.supportsArrangement(choice))
-            }
-        }
-    }
-
     private var cameraCountSelector: some View {
-        HStack(spacing: 0) {
-            ForEach([CameraArrangement.single, .dual], id: \.self) { choice in
-                let selected = model.cameraArrangement == choice
-                Button { model.chooseArrangement(choice) } label: {
-                    Group {
-                        if textSize.isAccessibilitySize || viewport.width < 360 {
-                            Image(systemName: choice.symbol).font(.system(size: 17, weight: .medium))
-                        } else {
-                            Text(choice.rawValue).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .foregroundStyle(selected ? Color.black : .white)
-                    .background(selected ? selection : .clear, in: Capsule())
-                    .contentShape(Rectangle())
-                }.accessibilityLabel(choice.rawValue + " rear camera")
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(choice))
+        let current = model.cameraArrangement
+        let next: CameraArrangement = current == .dual ? .single : .dual
+        return Button { model.chooseArrangement(next) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: current.symbol)
+                if !textSize.isAccessibilitySize {
+                    Text(current.rawValue).lineLimit(1).minimumScaleFactor(0.8)
+                }
             }
-        }.buttonStyle(.plain).frame(maxWidth: 124).padding(3)
-            .background(.white.opacity(0.12), in: Capsule())
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(current == .dual ? selection : .white)
+            .padding(.horizontal, 11).frame(minWidth: 44, minHeight: 32)
+            .background(Color(white: 0.15), in: Capsule())
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Camera arrangement")
+        .accessibilityValue(current.rawValue)
+        .accessibilityHint("Switch to " + next.rawValue)
+        .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(next))
     }
 
     private var selfieControl: some View {
@@ -875,7 +881,7 @@ struct CameraView: View {
             Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title3)
                 .frame(width: 44, height: 44)
                 .foregroundStyle(model.cameraArrangement == .selfie ? selection : .white)
-                .background(overlayColor, in: Circle())
+                .background(Color(white: 0.15), in: Circle())
         }.accessibilityLabel(destination == .selfie ? "Switch to Selfie" : "Return to " + destination.rawValue + " rear camera")
             .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(destination))
     }
@@ -889,20 +895,26 @@ struct CameraView: View {
             Button {
                 model.controlBinding.flash.wrappedValue = model.controls.flash == .off ? .auto : model.controls.flash == .auto ? .on : .off
             } label: {
-                headerValueLabel("Flash", value: flashLabel, icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill")
+                headerValueLabel("Flash", value: flashLabel, icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill",
+                                 caption: model.controls.flash == .auto ? "Auto" : nil)
                     .foregroundStyle(model.controls.flash == .off ? .white : selection)
             }.buttonStyle(hintStyle("Flash · cycle between Off, Auto and On"))
         }
     }
 
     private var settingsControl: some View {
-        Button { openTool() } label: {
-            Image(systemName: "line.3.horizontal").font(.system(size: 19, weight: .medium))
+        Button {
+            if quickPanelVisible { withAnimation(controlAnimation) { showsCaptureInfo = false } }
+            else { openTool() }
+        } label: {
+            Image(systemName: "line.3.horizontal").font(.system(size: 18, weight: .medium))
                 .frame(width: 44, height: 44)
-                .foregroundStyle(.white).background(overlayColor, in: Capsule())
-        }.accessibilityLabel("Camera controls")
+                .foregroundStyle(quickPanelVisible ? selection : .white)
+                .background(Color(white: 0.15), in: Circle())
+        }.accessibilityLabel(quickPanelVisible ? "Close quick controls" : "Quick controls")
             .buttonStyle(CameraControlHintStyle(message: "Customize toolbar", show: { _ in openTool(.toolbar) }, hide: dismissControlHint, holdAction: "Customize toolbar"))
-            .accessibilityHint("Tap for all settings. Press and hold to customize the toolbar.")
+            .accessibilityHint("Press and hold to customize the toolbar.")
+            .accessibilityAction(named: Text("Settings")) { if model.canConfigure { openTool(.preferences) } }
     }
 
     private var videoQualityControl: some View {
@@ -954,6 +966,18 @@ struct CameraView: View {
         }
     }
 
+    private var visibleToolbarItems: [ToolbarItemChoice] {
+        selectedToolbarItems.filter { item in
+            switch item {
+            case .flash: return model.canUseFlash
+            case .timer: return model.mode == .photo && !model.panoramaRunning
+            case .style: return model.mode == .photo && !model.panoramaSelected
+            case .color: return !model.camera.dualEnabled && model.camera.whiteBalanceAvailable
+            default: return true
+            }
+        }
+    }
+
     private var selectedToolbarItems: [ToolbarItemChoice] {
         ToolbarItemChoice.restored(from: toolbarItems)
     }
@@ -973,27 +997,42 @@ struct CameraView: View {
             if model.mode == .photo && !model.panoramaSelected { shotStyleControl }
         case .exposure:
             Button { openTool(.exposure) } label: {
-                headerValueLabel("Exposure", value: exposureValue, icon: "sun.max")
+                headerValueLabel("Exposure", value: exposureSummary, icon: "sun.max", caption: exposureValue == "+0.0" ? nil : exposureValue)
+            }
+        case .color:
+            Button { openTool(.color) } label: {
+                headerValueLabel("White balance", value: model.controls.automaticWhiteBalance ? "Auto" : "Manual", icon: "paintpalette")
+                    .foregroundStyle(model.controls.automaticWhiteBalance ? .white : selection)
             }
         case .grid:
             Button { showsGrid.toggle() } label: {
-                headerValueLabel("Composition grid", value: showsGrid ? "On" : "Off", icon: "square.split.3x3")
+                headerValueLabel("Composition grid", value: showsGrid ? "On" : "Off", icon: "grid")
+                    .foregroundStyle(showsGrid ? selection : .white)
             }
         }
     }
 
     private var captureHUD: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 4) {
-                ScrollView(.horizontal) {
-                    HStack(spacing: 4) {
-                        ForEach(selectedToolbarItems, id: \.self) { toolbarControl($0) }
-                    }.fixedSize(horizontal: true, vertical: false)
-                }.scrollIndicators(.hidden).scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-                settingsControl
-            }
-        }.disabled(!model.canConfigure).padding(.horizontal, 12)
-            .buttonStyle(.plain).contentShape(Rectangle())
+        let items = visibleToolbarItems
+        return HStack(spacing: 6) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    ForEach(items, id: \.self) { item in
+                        toolbarControl(item).fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
+                    }
+                }
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(items, id: \.self) { toolbarControl($0) }
+                    }
+                }
+            }.frame(maxWidth: .infinity)
+            settingsControl
+        }
+        .disabled(!model.canConfigure || model.panoramaRunning)
+        .padding(.horizontal, 12).padding(.vertical, 5)
+        .buttonStyle(.plain).contentShape(Rectangle())
     }
 
     private var toolbarEditor: some View {
@@ -1161,7 +1200,8 @@ struct CameraView: View {
             switch page {
             case .shoot: return model.mode == .photo && !model.panoramaSelected
             case .timer, .focus: return model.mode == .photo
-            case .color, .manualFocus: return !model.camera.dualEnabled
+            case .color: return !model.camera.dualEnabled && model.camera.whiteBalanceAvailable
+            case .manualFocus: return !model.camera.dualEnabled
             case .exposure, .details, .preferences: return true
             default: return false
             }
@@ -1171,7 +1211,7 @@ struct CameraView: View {
     private var menuShortcuts: some View {
         VStack(spacing: 0) {
             ForEach(visibleShortcuts, id: \.self) { page in
-                settingsLink(page == .focus ? focusPageTitle : page.rawValue, icon: page.icon) { toolPath.append(page) }
+                settingsLink(page.title, icon: page.icon) { toolPath.append(page) }
             }
         }
     }
@@ -1350,7 +1390,12 @@ struct CameraView: View {
             else {
                 HStack(spacing: 4) {
                     lensSelector()
-                    if !model.camera.dualEnabled { focusLockControl(nil); brightnessControl(nil) }
+                    if !model.camera.dualEnabled {
+                        focusLockControl(nil)
+                        if !visibleToolbarItems.contains(.exposure) { brightnessControl(nil) }
+                    } else if portraitDeck && !expandedCompanion {
+                        dualLayoutMenu
+                    }
                 }.transition(.opacity)
             }
         }.disabled(panelOpen).foregroundStyle(.white)
@@ -1358,24 +1403,24 @@ struct CameraView: View {
     }
 
     private var controlVisibilityButton: some View {
-        Button { setControlsCollapsed(!controlsCollapsed) } label: {
-            Group {
-                if controlsCollapsed { Label("Controls", systemImage: "slider.horizontal.3") }
-                else { Image(systemName: "eye.slash").font(.system(size: 16)) }
-            }
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
-            .background(controlsCollapsed ? overlayColor : .clear, in: Capsule())
-            .contentShape(Rectangle())
+        Button { setControlsCollapsed(false) } label: {
+            Label("Controls", systemImage: "slider.horizontal.3")
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8).frame(minWidth: 44, minHeight: 44)
+                .background(overlayColor, in: Capsule()).contentShape(Rectangle())
         }.buttonStyle(.plain)
-            .accessibilityLabel(controlsCollapsed ? "Show camera controls" : "Hide camera controls")
-            .accessibilityHint(canCollapseControls ? "Swipe down to hide controls; swipe up or tap Controls to restore" : "Finish or stop Stitch before hiding its controls")
-            .disabled(!controlsCollapsed && !canCollapseControls)
+            .accessibilityLabel("Show camera controls")
     }
 
     private var chromeSwipe: some Gesture {
         DragGesture(minimumDistance: 16).onEnded { gesture in
-            let collapsed = CameraChromePolicy.collapsed(after: gesture.translation, current: controlsCollapsed, canCollapse: canCollapseControls)
+            let delta = gesture.translation
+            if !controlsCollapsed && model.canConfigure && !panelOpen && !model.panoramaRunning &&
+                CameraChromePolicy.isUpwardSwipe(delta) {
+                openTool()
+                return
+            }
+            let collapsed = CameraChromePolicy.collapsed(after: delta, current: controlsCollapsed, canCollapse: canCollapseControls)
             if collapsed != controlsCollapsed { setControlsCollapsed(collapsed) }
         }
     }
@@ -1385,32 +1430,37 @@ struct CameraView: View {
 
     private func captureModePicker(landscape: Bool) -> some View {
         HStack(spacing: 4) {
-            HStack(spacing: 0) {
-                ForEach(Self.modes.indices, id: \.self) { index in
-                    let selected = index == selectedModeIndex
-                    let item = Self.modes[index]
-                    Button { model.chooseCaptureMode(index) } label: {
-                        HStack(spacing: 5) {
-                            if landscape || textSize.isAccessibilitySize || viewport.width >= 380 {
-                                Image(systemName: item.icon).font(.system(size: 15, weight: .medium))
-                            }
-                            if !landscape && !textSize.isAccessibilitySize {
-                                Text(item.title).font(.caption.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-                            }
+            ForEach(Self.modes.indices, id: \.self) { index in
+                let selected = index == selectedModeIndex
+                let item = Self.modes[index]
+                Button { model.chooseCaptureMode(index) } label: {
+                    Group {
+                        if landscape || textSize.isAccessibilitySize {
+                            Image(systemName: item.icon).font(.system(size: 17, weight: .medium))
+                        } else {
+                            Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(selected ? selection : .white)
-                        .background(selected ? selection.opacity(0.16) : .clear, in: Capsule())
-                        .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityLabel(index == 1 ? "Panorama" : item.title)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .disabled(!model.canConfigure)
-                }
+                    }
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(selected ? selection : .white)
+                    .overlay(alignment: .bottom) {
+                        if selected { Circle().fill(selection).frame(width: 5, height: 5).padding(.bottom, 2) }
+                    }
+                    .contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(index == 1 ? "Panorama" : item.title)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .disabled(!model.canConfigure)
             }
-            controlVisibilityButton
+            if model.mode == .photo && model.camera.dualAvailable && model.cameraArrangement != .selfie {
+                cameraCountSelector
+            }
         }
         .padding(.horizontal, 4)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .contain)
+        .accessibilityHint("Swipe up for quick controls or down to hide controls.")
+        .accessibilityAction(named: Text("Hide camera controls")) { setControlsCollapsed(true) }
         .simultaneousGesture(chromeSwipe)
     }
 
@@ -1494,10 +1544,10 @@ struct CameraView: View {
         }
     }
 
-    private func headerValueLabel(_ title: String, value: String, icon: String) -> some View {
-        VStack(spacing: 2) {
+    private func headerValueLabel(_ title: String, value: String, icon: String, caption: String? = nil) -> some View {
+        HStack(spacing: 3) {
             Image(systemName: icon).font(.body)
-            Text(value).font(.caption2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.75)
+            if let caption { Text(caption).font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1) }
         }
         .frame(minWidth: 44, minHeight: 44)
         .contentShape(Rectangle())
@@ -1512,8 +1562,10 @@ struct CameraView: View {
                 Text("10 seconds").tag(10)
             }
         } label: {
-            headerValueLabel("Timer", value: model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds)s", icon: "timer")
-        }.disabled(!model.canConfigure || panelOpen)
+            headerValueLabel("Timer", value: model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds)s", icon: "timer",
+                caption: model.timerSeconds == 0 ? nil : "\(model.timerSeconds)s")
+                .foregroundStyle(model.timerSeconds == 0 ? .white : selection)
+        }.disabled(!model.canConfigure)
     }
 
     private var shotStyleLabel: String {
@@ -1525,8 +1577,8 @@ struct CameraView: View {
 
     private var shotStyleControl: some View {
         Button { openTool(.shoot) } label: {
-            headerValueLabel("Shot style", value: shotStyleLabel, icon: "camera.filters")
-        }.disabled(!model.canConfigure || panelOpen)
+            headerValueLabel("Shot style", value: shotStyleLabel, icon: "camera.filters", caption: shotStyleLabel)
+        }.disabled(!model.canConfigure)
     }
 
     private func captureControls(landscape: Bool) -> some View {
@@ -1554,12 +1606,7 @@ struct CameraView: View {
                 if !controlsCollapsed {
                     Group {
                         if stitching { stitchFinishControl.font(.caption.weight(.semibold)).frame(minWidth: 60, minHeight: 48) }
-                        else if model.mode == .photo {
-                            VStack(spacing: 4) {
-                                cameraCountSelector
-                                selfieControl
-                            }
-                        }
+                        else if model.mode == .photo { selfieControl }
                         else { Color.clear.frame(width: 44, height: 44).accessibilityHidden(true) }
                     }.frame(maxWidth: .infinity)
                 }
@@ -1613,8 +1660,18 @@ struct CameraView: View {
     }
 
     private var toolPanelHeight: CGFloat {
+        if portraitDeck && quickPanelVisible {
+            let rows = (quickItems(toolbar: visibleToolbarItems).count + quickColumns - 1) / quickColumns
+            let height = CGFloat(94 + rows * 89)
+            let pinned = quickAccess && showQuickControls ? visibleShortcuts.count : 0
+            let extra = pinned == 0 ? 0 : CGFloat(44 + pinned * 48)
+            return min(viewport.height * 0.78, height + extra)
+        }
         if textSize.isAccessibilitySize { return .infinity }
         if showsRecent && model.recent?.isVideo == true { return 400 }
+        if portraitDeck && adjustingLiveImage && toolPath.last == .exposure && model.camera.dualEnabled {
+            return min(310, viewport.height * 0.56)
+        }
         if portraitDeck && adjustingLiveImage {
             return min(390, max(240, viewport.height * 0.46))
         }
@@ -1623,31 +1680,61 @@ struct CameraView: View {
 
     private var captureInfo: some View {
         VStack(spacing: 0) {
-            HStack {
+            if portraitDeck {
+                Capsule().fill(.white.opacity(0.35)).frame(width: 36, height: 4)
+                    .padding(.top, 9).frame(maxWidth: .infinity)
+                    .contentShape(Rectangle()).gesture(dismissPanelSwipe).accessibilityHidden(true)
+            }
+            HStack(spacing: 6) {
                 if !toolPath.isEmpty {
                     Button { toolPath.removeLast() } label: {
-                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
+                        panelIcon("chevron.left")
                     }.accessibilityLabel("Back")
                 }
-                Text(toolPath.last == .focus ? focusPageTitle : (toolPath.last?.rawValue ?? "Camera controls")).font(.headline)
+                Text(toolPath.last?.title ?? "Quick controls")
+                    .font(.title3.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true).layoutPriority(1)
-                Spacer()
-                if toolPath.last == .toolbar {
-                    Button("Done") { showsCaptureInfo = false }.frame(minWidth: 44, minHeight: 44)
-                } else {
-                Button { showHelp.toggle() } label: {
-                    Image(systemName: showHelp ? "info.circle.fill" : "info.circle").frame(width: 44, height: 44)
-                }.accessibilityLabel(showHelp ? "Hide tool explanations" : "Show tool explanations")
-                Button { withAnimation(controlAnimation) { showsCaptureInfo = false } } label: {
-                    Image(systemName: "xmark").frame(width: 44, height: 44)
-                }.accessibilityLabel("Close camera tools")
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if toolPath.isEmpty {
+                    Button { toolPath.append(.preferences) } label: {
+                        panelIcon("gearshape")
+                    }.accessibilityLabel("Settings")
                 }
-            }.padding(.horizontal, 12).fixedSize(horizontal: false, vertical: true)
+                if toolPath.last == .toolbar {
+                    Button("Done") {
+                        if toolPath.count > 1 { toolPath.removeLast() }
+                        else { showsCaptureInfo = false }
+                    }.frame(minWidth: 44, minHeight: 44).foregroundStyle(selection)
+                } else {
+                    Button { withAnimation(controlAnimation) { showsCaptureInfo = false } } label: {
+                        panelIcon("xmark")
+                    }.accessibilityLabel("Return to camera")
+                }
+            }
+            .buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 5)
+            .contentShape(Rectangle())
+            .simultaneousGesture(dismissPanelSwipe)
             toolPage(toolPath.last ?? .captureSettings)
+                .id(toolPath.last)
         }
-        .background(menuBackground, in: RoundedRectangle(cornerRadius: 12))
-        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.white.opacity(0.15), lineWidth: 1).allowsHitTesting(false) }
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .background(Color(white: toolPath.last == .preferences ? 0.035 : 0.085))
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+    }
+
+    private var dismissPanelSwipe: some Gesture {
+        DragGesture(minimumDistance: 20).onEnded { gesture in
+            if CameraChromePolicy.collapsed(after: gesture.translation, current: false, canCollapse: true) {
+                withAnimation(controlAnimation) { showsCaptureInfo = false }
+            }
+        }
+    }
+
+    private func panelIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.body.weight(.medium))
+            .frame(width: 36, height: 36)
+            .background(.white.opacity(0.09), in: Circle())
+            .frame(width: 44, height: 44).contentShape(Rectangle())
     }
 
     private var dualTargetPicker: some View {
@@ -1663,181 +1750,171 @@ struct CameraView: View {
 
     private func settingsLink(_ title: String, icon: String, value: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Image(systemName: icon).frame(width: 24).foregroundStyle(selection)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.callout)
-                    if let value { Text(value).font(.caption).foregroundStyle(.secondary) }
+                if let value {
+                    LabeledContent(title, value: value)
+                } else {
+                    Text(title)
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 8)
                 Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
             }
+            .font(.callout)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-            .padding(.vertical, 4).contentShape(Rectangle())
+            .contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityElement(children: .combine)
     }
 
-    private var visualModePicker: some View {
-        let selected = selectedModeIndex
-        return HStack(spacing: 4) {
-            ForEach(Self.modes.indices, id: \.self) { index in
-                Button { model.chooseCaptureMode(index) } label: {
-                    VStack(spacing: 5) {
-                        Image(systemName: Self.modes[index].icon).font(.title3)
-                        Text(Self.modes[index].title).font(.caption.weight(.semibold))
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 56)
-                    .foregroundStyle(index == selected ? Color.black : .white)
-                    .background(index == selected ? selection : .clear, in: RoundedRectangle(cornerRadius: 10))
-                }.accessibilityLabel(index == 1 ? "Panorama" : Self.modes[index].title)
-                    .accessibilityAddTraits(index == selected ? .isSelected : [])
-            }
-        }.padding(4).background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
-            .buttonStyle(.plain).accessibilityElement(children: .contain).accessibilityLabel("Capture mode")
-    }
-
-    private func shootingTile(_ title: String, icon: String, value: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: icon).font(.title3).foregroundStyle(selection).frame(width: 24)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.caption).foregroundStyle(.secondary)
-                Text(value).font(.subheadline.weight(.semibold)).foregroundStyle(.white)
-            }
-            Spacer(minLength: 0)
+    private var dualLayoutPicker: some View {
+        Picker("Dual layout", selection: Binding(get: { enlargedDualIndex != nil }, set: { floating in
+            expandedCompanion = false
+            enlargedDualIndex = floating ? selectedDualIndex : nil
+        })) {
+            Text("Floating").tag(true)
+            Text("Split view").tag(false)
         }
-        .padding(10).frame(maxWidth: .infinity, minHeight: 62)
-        .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
-        .contentShape(Rectangle()).accessibilityElement(children: .combine)
     }
 
-    private var shootingTiles: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilitySize ? 240 : 132), spacing: 8)], spacing: 8) {
-            Menu {
-                cameraArrangementPicker
-            } label: { shootingTile("Cameras", icon: model.cameraArrangement.symbol, value: model.cameraArrangement.rawValue) }
-            Button { toolPath.append(.timer) } label: {
-                shootingTile("Timer", icon: "timer", value: model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds)s")
-            }
-            if model.panoramaSelected {
-                Button { toolPath.append(.panorama) } label: {
-                    shootingTile("Panorama", icon: "pano", value: model.panoramaMethod.rawValue)
+    private var dualLayoutMenu: some View {
+        Menu { dualLayoutPicker } label: {
+            Image(systemName: enlargedDualIndex == nil ? "rectangle.split.1x2" : "rectangle.on.rectangle")
+                .frame(width: 44, height: 44)
+        }.accessibilityLabel("Dual layout")
+            .accessibilityValue(enlargedDualIndex == nil ? "Split view" : "Floating")
+            .disabled(!model.canConfigure)
+    }
+
+    private var supportsEyeFocusTools: Bool {
+        model.mode == .photo && !model.camera.dualEnabled && !model.panoramaSelected
+    }
+
+    private var quickColumns: Int {
+        textSize.isAccessibilitySize ? 1 : textSize >= .xxLarge ? 2 : 3
+    }
+
+    private func quickItems(toolbar: [ToolbarItemChoice]) -> [CameraQuickItem] {
+        CameraQuickItem.items(video: model.mode == .video, panorama: model.panoramaSelected,
+            dual: model.camera.dualEnabled, depth: model.camera.depthAvailable ||
+                model.camera.lenses.contains { $0.name == "Depth" || $0.name == "Front Depth" },
+            whiteBalance: model.camera.whiteBalanceAvailable, flash: model.canUseFlash,
+            toolbar: toolbar)
+    }
+
+    private var quickControls: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4),
+                    count: quickColumns), spacing: 12) {
+                    ForEach(quickItems(toolbar: showsQuickToolbar ? visibleToolbarItems : []), id: \.self) { item in
+                        quickControl(item)
+                    }
+                }.buttonStyle(.plain).disabled(!model.canConfigure)
+                if quickAccess && showQuickControls && !visibleShortcuts.isEmpty {
+                    CameraSettingsSection("Pinned") { menuShortcuts }.disabled(!model.canConfigure)
                 }
-            } else {
-                Button { toolPath.append(.shoot) } label: {
-                    shootingTile("Shot style", icon: "camera.filters", value: shotStyleLabel)
-                }
-                if model.canUseFlash {
-                    Menu {
-                        Picker("Flash", selection: model.controlBinding.flash) {
-                            Text("Off").tag(AVCaptureDevice.FlashMode.off)
-                            Text("Auto").tag(AVCaptureDevice.FlashMode.auto)
-                            Text("On").tag(AVCaptureDevice.FlashMode.on)
-                        }
-                    } label: {
-                        shootingTile("Flash", icon: model.controls.flash == .off ? "bolt.slash" : "bolt.fill", value: flashLabel)
+            }.padding(.horizontal, 10).padding(.vertical, 8)
+        }
+        .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private func quickLabel(_ item: CameraQuickItem, selected: Bool = false, value: String = "") -> some View {
+        let layout = textSize.isAccessibilitySize ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 6))
+        return layout {
+            Image(systemName: item.icon).font(.title3.weight(.medium))
+                .foregroundStyle(selected ? Color.black : .white)
+                .frame(width: 48, height: 48)
+                .background(selected ? selection : Color.white.opacity(0.09), in: Circle())
+                .overlay(alignment: .bottomTrailing) {
+                    if selected {
+                        Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette)
+                            .foregroundStyle(.black, selection).font(.caption)
+                            .background(selection, in: Circle())
                     }
                 }
+            Text(item.rawValue).font(.footnote.weight(selected ? .semibold : .medium))
+                .foregroundStyle(selected ? selection : .white)
+                .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, minHeight: 76, alignment: textSize.isAccessibilitySize ? .leading : .top)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore).accessibilityLabel(item.rawValue)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func quickButton(_ item: CameraQuickItem, selected: Bool = false, value: String = "", action: @escaping () -> Void) -> some View {
+        Button(action: action) { quickLabel(item, selected: selected, value: value) }
+    }
+
+    @ViewBuilder private func quickControl(_ item: CameraQuickItem) -> some View {
+        switch item {
+        case .night:
+            let on = model.captureStyle == "Night"
+            quickButton(item, selected: on) {
+                if model.camera.dualEnabled {
+                    model.setNightEnabled(!on)
+                    showsCaptureInfo = false
+                } else { useTool(on ? .automatic : .night) }
+            }.accessibilityHint("Night beta combines several photos. Hold still during capture.")
+        case .action, .bestShot:
+            let action = item == .action
+            let on = action ? model.captureStyle == "Action" : model.captureStyle == "Auto" && model.burstEnabled
+            quickButton(item, selected: on) { useTool(on ? .automatic : (action ? .action : .burst)) }
+                .accessibilityHint(action ? "Fast shutter and three photos in good light" : "Take three photos and choose one")
+        case .grid:
+            quickButton(item, selected: showsGrid, value: showsGrid ? "On" : "Off") { showsGrid.toggle() }
+        case .focus:
+            let adjusted = (!model.camera.dualEnabled && (!model.controls.automaticFocus || model.camera.eyeFocusEnabled)) ||
+                (model.mode == .photo && model.exposurePointOnly)
+            quickButton(item, selected: adjusted) {
+                toolPath.append(model.mode == .video ? .manualFocus : .focus)
             }
-        }.buttonStyle(.plain)
-    }
-
-    private var framingTiles: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: textSize.isAccessibilitySize ? 240 : 132), spacing: 8)], spacing: 8) {
+        case .exposure:
+            quickButton(item, selected: manualExposure || abs(model.camera.dualEnabled ? model.dualBrightness[selectedDualIndex] : model.exposureBias) > 0.05,
+                        value: exposureSummary) { toolPath.append(.exposure) }
+        case .color:
+            quickButton(item, selected: !model.controls.automaticWhiteBalance) { toolPath.append(.color) }
+        case .depth:
+            quickButton(item, selected: model.camera.depthEnabled) {
+                if model.camera.depthEnabled { model.engine.setDepthEnabled(false) }
+                else { useTool(.depth) }
+            }.accessibilityHint("Uses a depth-capable camera and the original photo framing")
+        case .longExposure:
+            quickButton(item, selected: model.captureStyle == "Long Exposure") { toolPath.append(.longExposure) }
+        case .layout:
+            Menu { dualLayoutPicker } label: {
+                quickLabel(item, value: enlargedDualIndex == nil ? "Split view" : "Floating")
+            }
+        case .style:
+            quickButton(item, value: shotStyleLabel) { toolPath.append(.shoot) }
+        case .timer:
+            quickButton(item, selected: model.timerSeconds > 0, value: model.timerSeconds == 0 ? "Off" : "\(model.timerSeconds) seconds") {
+                toolPath.append(.timer)
+            }
+        case .panorama:
+            quickButton(item, value: model.panoramaMethod.rawValue) { toolPath.append(.panorama) }
+        case .video:
+            quickButton(item, value: model.camera.videoLabel) { toolPath.append(.video) }
+        case .framing:
+            Menu { photoAspectPicker } label: { quickLabel(item, value: photoAspectLabel) }
+        case .flash:
             Menu {
-                Picker("Dual layout", selection: Binding(get: { enlargedDualIndex != nil }, set: { floating in
-                    expandedCompanion = false
-                    enlargedDualIndex = floating ? selectedDualIndex : nil
-                })) {
-                    Text("Viewfinder").tag(true)
-                    Text("Control deck").tag(false)
+                Picker("Flash", selection: model.controlBinding.flash) {
+                    Text("Off").tag(AVCaptureDevice.FlashMode.off)
+                    Text("Auto").tag(AVCaptureDevice.FlashMode.auto)
+                    Text("On").tag(AVCaptureDevice.FlashMode.on)
                 }
-            } label: {
-                shootingTile("Dual layout", icon: "rectangle.on.rectangle", value: enlargedDualIndex != nil ? "Viewfinder" : "Control deck")
-            }.accessibilityHint("Sets the arrangement of the two previews in Dual mode.")
-                .disabled(!model.canConfigure || !model.camera.dualAvailable)
-            Toggle(isOn: $showsGrid) {
-                shootingTile("Framing grid", icon: "square.split.3x3", value: showsGrid ? "On" : "Off")
-            }.toggleStyle(.button)
-        }.buttonStyle(.plain)
+            } label: { quickLabel(item, selected: model.controls.flash != .off, value: flashLabel) }
+        }
     }
-
-    private var supportsDepthTools: Bool { !model.camera.dualEnabled && !model.panoramaSelected }
-    private var focusPageTitle: String { supportsDepthTools ? "Focus & depth" : "Focus & metering" }
 
     @ViewBuilder private func toolPage(_ page: CameraToolPage) -> some View {
         Group {
             switch page {
             case .toolbar: toolbarEditor
-            case .captureSettings:
-                CompactToolLayout {
-                    CameraSettingsSection("Camera") {
-                        visualModePicker
-                        let index: Int? = model.camera.dualEnabled ? selectedDualIndex : nil
-                        if model.camera.dualEnabled {
-                            dualTargetPicker
-                        }
-                        let zoom = zoomState(index)
-                        if zoom.maximum > zoom.minimum {
-                            LabeledContent {
-                                Text(zoomText(zoom.value)).monospacedDigit()
-                            } label: {
-                                Label(index.map { dualLensName($0) + " zoom" } ?? "Zoom", systemImage: "plus.magnifyingglass")
-                            }.padding(.top, 10)
-                            Slider(value: Binding(get: { zoom.value }, set: { value in
-                                model.engine.setZoom(value, deviceID: zoom.deviceID, dualIndex: index)
-                            }), in: zoom.minimum...zoom.maximum)
-                                .accessibilityLabel(index.map { dualLensName($0) + " zoom" } ?? "Zoom").accessibilityValue(zoomText(zoom.value))
-                        }
-                        if focusIsLocked(index) {
-                            Button("Unlock focus") { model.unlockFocus(index) }
-                        }
-                    }.disabled(!model.canConfigure)
-                    CameraSettingsSection("Framing") {
-                        framingTiles
-                        if model.mode == .photo {
-                            settingsLink(focusPageTitle, icon: "viewfinder") { toolPath.append(.focus) }
-                        }
-                        if model.mode == .photo && !model.camera.dualEnabled {
-                            settingsLink("Guides", icon: "waveform.path", value: model.camera.analysisMode) { toolPath.append(.guides) }
-                        }
-                    }
-                    if model.mode == .photo {
-                        CameraSettingsSection("Shooting") {
-                            shootingTiles
-                        }.disabled(!model.canConfigure)
-                    }
-                    if model.mode == .video || !model.panoramaSelected {
-                        CameraSettingsSection("Format") {
-                            if model.mode == .video {
-                                settingsLink("Video quality", icon: "video", value: model.camera.videoLabel) { toolPath.append(.video) }
-                            } else {
-                                photoAspectPicker.pickerStyle(.menu).frame(minHeight: 48)
-                            }
-                        }.disabled(!model.canConfigure)
-                    }
-                    CameraSettingsSection("Image adjustments") {
-                        settingsLink("Exposure", icon: "sun.max", value: exposureSummary) { toolPath.append(.exposure) }
-                        if !model.camera.dualEnabled {
-                            settingsLink("White balance", icon: "paintpalette", value: model.controls.automaticWhiteBalance ? "Auto" : "Manual") { toolPath.append(.color) }
-                            settingsLink("Focus", icon: "viewfinder", value: model.controls.automaticFocus ? "Auto" : "Manual") { toolPath.append(.manualFocus) }
-                        }
-                    }.disabled(!model.canConfigure)
-                    if model.mode == .photo && !model.camera.dualEnabled && !model.panoramaSelected {
-                        settingsLink("Long exposure", icon: "sparkles", value: model.captureStyle == "Long Exposure" ? "On" : "Off") { toolPath.append(.longExposure) }
-                            .disabled(!model.canConfigure)
-                    }
-                    if quickAccess && showQuickControls && !visibleShortcuts.isEmpty {
-                        CameraSettingsSection("Shortcuts") { menuShortcuts }
-                    }
-                    CameraSettingsSection("App") {
-                        settingsLink("App settings", icon: "gearshape") { toolPath.append(.preferences) }
-                        settingsLink("Capture info", icon: "info.circle") { toolPath.append(.details) }
-                        if hasAdjustments {
-                            Button("Reset camera controls", action: model.resetControls).frame(minHeight: 48)
-                                .disabled(!model.canConfigure)
-                        }
-                    }
-                }
+            case .captureSettings: quickControls
+            case .preferences: cameraSettings
             case .panorama:
                 CompactToolLayout {
                     Text(model.camera.dualEnabled ? "Two perspectives, one panorama session" : "Choose how to capture").font(.headline)
@@ -1864,7 +1941,10 @@ struct CameraView: View {
                     }.pickerStyle(.menu)
                     LabeledContent("Actual shutter / ISO", value: model.camera.exposureLabel)
                     Text("Total time combines separate stills, not one continuous shutter exposure. Up to 90 frames at 12 MP; heat, memory and storage limits may end the sequence early. The combined JPEG and one reference original are saved; intermediate frames are temporary.").font(.caption)
-                    Button("Focus & exposure") { toolPath.append(.exposure) }
+                    Button("Exposure") { toolPath.append(.exposure) }
+                    if model.captureStyle == "Long Exposure" {
+                        Button("Turn off long exposure") { useTool(.automatic) }.disabled(!model.canConfigure)
+                    }
                     Button("Use long exposure") { model.enableLongExposure(); showsCaptureInfo = false }
                         .buttonStyle(.borderedProminent).foregroundStyle(.black)
                         .disabled(!model.canConfigure || model.camera.dualEnabled || model.mode != .photo || model.panoramaSelected)
@@ -1886,11 +1966,10 @@ struct CameraView: View {
                     if model.camera.dualEnabled && page == .exposure {
                         let index = selectedDualIndex
                         dualTargetPicker
-                        Text(dualLensName(index) + " brightness")
-                            .foregroundStyle(selection)
-                        Slider(value: Binding(get: { model.dualBrightness[index] }, set: { model.setDualBrightness($0, index: index) }), in: -2...2, step: 0.1)
-                            .accessibilityLabel(dualLensName(index) + " brightness")
-                        Text(String(format: "%+.1f EV", model.dualBrightness[index])).monospacedDigit()
+                        let bias = Binding<Float>(get: { model.dualBrightness[index] },
+                                                  set: { model.setDualBrightness($0, index: index) })
+                        ExposureCompensation(title: dualLensName(index) + " exposure", bias: bias)
+                            .disabled(!model.canConfigure)
                     } else if model.camera.dualEnabled {
                         Text("Manual controls use a single camera.")
                         Button("Switch to single Photo") { model.activate(.automatic) }.buttonStyle(.borderedProminent).foregroundStyle(.black)
@@ -1902,7 +1981,89 @@ struct CameraView: View {
                 CompactToolLayout { simpleToolPage(page) }
             }
         }
-        .navigationTitle(page.rawValue).navigationBarTitleDisplayMode(.inline)
+        .navigationTitle(page.title).navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var cameraSettings: some View {
+        CompactToolLayout {
+            CameraSettingsSection("Capture") {
+                if model.mode == .video {
+                    settingsLink("Video quality", icon: "video", value: model.camera.videoLabel) { toolPath.append(.video) }
+                } else if model.panoramaSelected {
+                    settingsLink("Panorama", icon: "pano", value: model.panoramaMethod.rawValue) { toolPath.append(.panorama) }
+                } else {
+                    LabeledContent {
+                        photoAspectPicker.labelsHidden().pickerStyle(.menu)
+                    } label: { Label("Photo framing", systemImage: "aspectratio") }
+                    .frame(minHeight: 48)
+                }
+                if model.mode == .photo && !model.camera.dualEnabled {
+                    settingsLink("Viewfinder guides", icon: "waveform.path", value: model.camera.analysisMode) { toolPath.append(.guides) }
+                }
+            }.disabled(!model.canConfigure)
+
+            CameraSettingsSection("Layout") {
+                if model.camera.dualAvailable && model.mode == .photo {
+                    LabeledContent {
+                        dualLayoutPicker.labelsHidden().pickerStyle(.menu)
+                    } label: { Label("Dual layout", systemImage: "rectangle.on.rectangle") }
+                    .frame(minHeight: 48).disabled(!model.canConfigure)
+                    if enlargedDualIndex != nil {
+                        floatingCornerPicker
+                    }
+                }
+                settingsLink("Customize toolbar", icon: "slider.horizontal.3") { toolPath.append(.toolbar) }
+                settingsLink("Pinned controls", icon: "pin") { toolPath.append(.shortcuts) }
+                Button {
+                    showsCaptureInfo = false
+                    setControlsCollapsed(true)
+                } label: {
+                    Label("Hide camera controls", systemImage: "eye.slash").frame(minHeight: 48)
+                }.buttonStyle(.plain).accessibilityHint("Tap Controls beside the shutter to bring them back.")
+                    .disabled(model.panoramaRunning && model.panoramaMethod == .stitch)
+            }
+
+            CameraSettingsSection("Preferences") {
+                preference("Rotate layout", icon: "rotate.right", isOn: $adaptiveLayout)
+                preference("Low-light hints", icon: "moon", isOn: $sceneHints)
+                preference("Capture vibrations", icon: "iphone.radiowaves.left.and.right", isOn: $model.haptics)
+                preference("Remember controls", icon: "clock.arrow.circlepath", isOn: $rememberSetup)
+                preference("Tool explanations", icon: "questionmark.circle", isOn: $showHelp)
+                preference("Photo details", icon: "photo", isOn: $showCaptureDetails)
+            }
+            CameraSettingsSection("Support") {
+                settingsLink("About Pixda", icon: "info.circle") { toolPath.append(.details) }
+                settingsLink("Device health & testing", icon: "checklist") { toolPath.append(.checks) }
+                Button("Clear recent preview") { Task { await model.clearRecent() } }.frame(minHeight: 48)
+                    .disabled(model.recent == nil || !model.canConfigure)
+                    .accessibilityHint("Keeps your photos and unsaved captures")
+                if hasAdjustments {
+                    Button("Reset camera controls", action: model.resetControls).frame(minHeight: 48)
+                        .disabled(!model.canConfigure)
+                }
+            }
+        }
+        .labelStyle(.titleAndIcon)
+        .font(.callout)
+    }
+
+    private var floatingCornerPicker: some View {
+        LabeledContent {
+            Picker("Floating corner", selection: Binding(get: { companionX >= 0 || companionY >= 0 ? -1 : dualCorner }, set: { corner in
+                dualCorner = corner; companionX = -1; companionY = -1
+            })) {
+                if companionX >= 0 || companionY >= 0 { Text("Custom").tag(-1).disabled(true) }
+                Text("Top left").tag(0); Text("Top right").tag(1)
+                Text("Bottom left").tag(2); Text("Bottom right").tag(3)
+            }.labelsHidden().pickerStyle(.menu)
+        } label: { Label("Floating corner", systemImage: "arrow.up.right.and.arrow.down.left") }
+        .frame(minHeight: 48)
+    }
+
+    private func preference(_ name: String, icon: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Label { Text(name) } icon: { Image(systemName: icon).foregroundStyle(selection).frame(width: 24) }
+        }.frame(minHeight: 48)
     }
 
     private func useTool(_ tool: QuickCaptureTool) {
@@ -1932,15 +2093,17 @@ struct CameraView: View {
                 Text(model.camera.resolution).font(.caption).monospacedDigit()
                 }
             } else {
-            if model.mode == .video {
-                Text("Selecting a style switches to its compatible Photo setup.").font(.footnote)
-            }
             featureButton("Automatic", icon: "camera", detail: "Everyday photos with automatic settings") { useTool(.automatic) }
             featureButton("Action burst", icon: "figure.run", detail: "Fast shutter and 3 photos. Needs good light.") { useTool(.action) }
             featureButton("Night · Beta", icon: "moon", detail: "Align matching frames; preserve a reference original. Best for still scenes.") { useTool(.night) }
             featureButton("Best Shot", icon: "square.stack", detail: "Take 3 photos, then choose your favorite") { useTool(.burst) }
             }
         case .focus:
+            if !model.camera.dualEnabled {
+                settingsLink("Focus distance", icon: "viewfinder", value: model.controls.automaticFocus ? "Auto" : "Manual") {
+                    toolPath.append(.manualFocus)
+                }
+            }
             Picker("Tap adjusts", selection: $model.exposurePointOnly) {
                 Text("Focus").tag(false); Text("Brightness").tag(true)
             }.pickerStyle(.segmented)
@@ -1949,14 +2112,9 @@ struct CameraView: View {
                 model.resetFocusAndMetering()
             }.buttonStyle(.bordered).disabled(!model.canConfigure)
                 .accessibilityHint("Restores autofocus and centers automatic metering. Keeps framing, manual exposure, white balance and shot style.")
-            if supportsDepthTools {
+            if supportsEyeFocusTools {
                 featureButton(model.camera.eyeFocusEnabled ? "Turn off eye focus" : "Eye focus · Beta", icon: "eye", detail: "Follows an eye on the largest face in rear Photo mode.") {
                     if model.camera.eyeFocusEnabled { model.setEyeFocus(false) } else { useTool(.eye) }
-                }
-                if model.camera.lenses.contains(where: { $0.name == "Depth" || $0.name == "Front Depth" }) {
-                    featureButton(model.camera.depthEnabled ? "Turn off depth" : "Depth capture", icon: "square.3.layers.3d", detail: "Switches to a depth-capable camera. Saves depth without adding blur.") {
-                        if model.camera.depthEnabled { model.engine.setDepthEnabled(false) } else { useTool(.depth) }
-                    }
                 }
             }
         case .timer:
@@ -1969,13 +2127,13 @@ struct CameraView: View {
         case .video:
             VideoQualityControls(model: model)
         case .shortcuts:
-            Toggle("Menu shortcuts", isOn: menuShortcutsEnabled)
+            Toggle("Show pinned controls", isOn: menuShortcutsEnabled)
             if quickAccess && showQuickControls {
-            shortcutPicker("First", selection: $pin1, excluding: [pin2, pin3])
-            shortcutPicker("Second", selection: $pin2, excluding: [pin1, pin3])
-            shortcutPicker("Third", selection: $pin3, excluding: [pin1, pin2])
+                shortcutPicker("First", selection: $pin1, excluding: [pin2, pin3])
+                shortcutPicker("Second", selection: $pin2, excluding: [pin1, pin3])
+                shortcutPicker("Third", selection: $pin3, excluding: [pin1, pin2])
             }
-            Text("Choose three tools for the Shortcuts section in Camera controls.").font(.footnote)
+            Text("Pinned tools appear below the grid in Quick controls when available.").font(.footnote)
         case .checks:
             Text("iPhone beta checks").font(.headline)
             Button("Restart camera preview") { model.engine.restartPreview() }
@@ -1997,33 +2155,6 @@ struct CameraView: View {
             }.buttonStyle(.bordered)
             Button("Reset checklist") { passedChecks = []; checkIndex = 0 }
             Text("Mark a check only after testing it. No results are uploaded.").font(.footnote)
-        case .preferences:
-            CameraSettingsSection("Viewfinder") {
-                Toggle("Rotate layout", isOn: $adaptiveLayout).frame(minHeight: 48)
-                Toggle("Low-light hints", isOn: $sceneHints).frame(minHeight: 48)
-            }
-            CameraSettingsSection("Capture") {
-                Toggle("Capture vibrations", isOn: $model.haptics).frame(minHeight: 48)
-                Toggle("Remember controls", isOn: $rememberSetup).frame(minHeight: 48)
-                Text("Quality starts at the highest supported preset on each launch. Recording never resumes automatically.").font(.caption).foregroundStyle(.secondary)
-            }
-            CameraSettingsSection("Layout & shortcuts") {
-                Picker("Floating preview corner", selection: Binding(get: { companionX >= 0 || companionY >= 0 ? -1 : dualCorner }, set: { corner in
-                    dualCorner = corner; companionX = -1; companionY = -1
-                })) {
-                    if companionX >= 0 || companionY >= 0 { Text("Custom").tag(-1).disabled(true) }
-                    Text("Top left").tag(0); Text("Top right").tag(1)
-                    Text("Bottom left").tag(2); Text("Bottom right").tag(3)
-                }.pickerStyle(.menu).frame(minHeight: 48)
-                settingsLink("Camera shortcuts", icon: "pin") { toolPath.append(.shortcuts) }
-            }
-            CameraSettingsSection("History & support") {
-                Toggle("Photo details", isOn: $showCaptureDetails).frame(minHeight: 48)
-                Button("Clear recent preview") { Task { await model.clearRecent() } }.frame(minHeight: 48)
-                    .disabled(model.recent == nil || !model.canConfigure)
-                Text("Photos and unsaved captures are kept.").font(.caption).foregroundStyle(.secondary)
-                settingsLink("Device health & testing", icon: "checklist") { toolPath.append(.checks) }
-            }
         case .details:
             LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")
             LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown")
@@ -2078,13 +2209,13 @@ struct CameraView: View {
             Picker(title, selection: selection) {
                 ForEach([CameraToolPage.shoot, .focus, .timer, .exposure, .color, .manualFocus, .details, .preferences].filter {
                     !excluding.contains($0.rawValue) || $0.rawValue == selection.wrappedValue
-                }, id: \.self) { Text($0.rawValue).tag($0.rawValue) }
+                }, id: \.self) { Text($0.title).tag($0.rawValue) }
             }.pickerStyle(.menu).labelsHidden()
         }
     }
     private let deviceChecks = [
         "Layout: check Photo, Pano and Video with controls shown and collapsed. Global controls appear once at the top; modes and shutter stay at the bottom. In Dual, use each lens chip to adjust that camera and test all four inset corners.",
-        "Hold Flash to see its explanation. Hold Camera controls to customize the toolbar. Verify that a short tap still opens the controls and that VoiceOver announces both actions.",
+        "Hold Flash to see its explanation. Hold Quick controls to customize the toolbar. Verify that a short tap still opens the controls and that VoiceOver announces both actions.",
         "Focus lock: hold to lock focus separately on each supported Dual lens. Rotate the phone: the lock indicator must remain accurate. Tap one lock to resume autofocus on that lens only, leaving the other lens and brightness unchanged. Fixed-focus lenses must not offer Unlock.",
         "Overlays: aim at bright white and dark scenes. Check that controls and messages remain readable without broad black panels covering either preview. Check the panorama guidance overlay. Collapse and restore controls; capture failures and recording state must remain visible.",
         "Endurance: run 10 rounds of Photo → Dual → Panorama → Video → Photo. Take one photo or pair in each photo mode and a 10-second video. Finish each save before switching. Export diagnostics if the preview freezes or the app closes; after relaunch, export before repeating the test.",
@@ -2123,10 +2254,68 @@ struct CameraView: View {
     }
 }
 
+enum CameraQuickItem: String, Hashable {
+    case night = "Night", action = "Action", bestShot = "Best Shot"
+    case grid = "Grid", focus = "Focus", exposure = "Exposure"
+    case color = "White balance", depth = "Depth", longExposure = "Long exposure"
+    case layout = "Dual layout", style = "Shot style", timer = "Timer"
+    case panorama = "Pano method", video = "Video quality", framing = "Aspect ratio", flash = "Flash"
+
+    var icon: String {
+        switch self {
+        case .night: return "moon"
+        case .action: return "figure.run"
+        case .bestShot: return "square.stack"
+        case .grid: return "grid"
+        case .focus: return "viewfinder"
+        case .exposure: return "sun.max"
+        case .color: return "paintpalette"
+        case .depth: return "square.3.layers.3d"
+        case .longExposure: return "hourglass"
+        case .layout: return "rectangle.on.rectangle"
+        case .style: return "camera.filters"
+        case .timer: return "timer"
+        case .panorama: return "pano"
+        case .video: return "video"
+        case .framing: return "aspectratio"
+        case .flash: return "bolt"
+        }
+    }
+
+    static func items(video: Bool, panorama: Bool, dual: Bool, depth: Bool,
+                      whiteBalance: Bool, flash: Bool, toolbar: [ToolbarItemChoice]) -> [Self] {
+        if video {
+            var items: [Self] = [.video, .exposure]
+            if whiteBalance { items.append(.color) }
+            items.append(contentsOf: [.grid, .focus])
+            return items
+        }
+        if panorama {
+            var items: [Self] = [.panorama, .timer, .grid, .exposure, .focus]
+            if dual { items.append(.layout) }
+            else if whiteBalance { items.append(.color) }
+            return items
+        }
+        var items: [Self]
+        if dual {
+            items = [.night, .style, .layout, .grid, .focus, .exposure]
+        } else {
+            items = [.night, .action, .bestShot, .grid, .focus, .exposure]
+            if whiteBalance { items.append(.color) }
+            if depth { items.append(.depth) }
+            items.append(.longExposure)
+            if flash && !toolbar.contains(.flash) { items.append(.flash) }
+        }
+        if !toolbar.contains(.timer) { items.append(.timer) }
+        if !toolbar.contains(.format) { items.append(.framing) }
+        return items
+    }
+}
+
 enum ToolbarItemChoice: String, CaseIterable {
     case flash = "Flash", format = "Format", timer = "Timer", style = "Shot style"
-    case exposure = "Exposure", grid = "Grid"
-    static let initial = [Self.flash, .format, .timer, .style].map(\.rawValue).joined(separator: ",")
+    case exposure = "Exposure", grid = "Grid", color = "White balance"
+    static let initial = [Self.flash, .format, .timer, .exposure].map(\.rawValue).joined(separator: ",")
 
     static func restored(from stored: String) -> [Self] {
         // Older layouts may include shortcuts that no longer exist.
@@ -2144,6 +2333,19 @@ private enum CameraToolPage: String, Hashable {
     case shoot = "Shot styles", focus = "Focus & depth", timer = "Timer", video = "Video quality"
     case panorama = "Panorama", longExposure = "Long exposure", rescue = "Photo Rescue", preferences = "App settings"
     case exposure = "Exposure", color = "Color", manualFocus = "Manual focus", details = "Info", gallery = "Design Preview"
+    // Raw values also identify previously saved pins.
+    var title: String {
+        switch self {
+        case .captureSettings: return "Quick controls"
+        case .preferences: return "Settings"
+        case .shortcuts: return "Pinned controls"
+        case .focus: return "Focus & metering"
+        case .color: return "White balance"
+        case .details: return "About Pixda"
+        default: return rawValue
+        }
+    }
+
     var icon: String {
         switch self {
         case .toolbar: return "line.3.horizontal.decrease"
@@ -2167,7 +2369,7 @@ private enum CameraToolPage: String, Hashable {
     }
 }
 
-/// One surface, with headings and spacing rather than nested cards.
+/// One group per section. Individual settings remain plain rows.
 private struct CameraSettingsSection<Content: View>: View {
     let title: String
     @ViewBuilder let content: () -> Content
@@ -2177,9 +2379,12 @@ private struct CameraSettingsSection<Content: View>: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                .accessibilityAddTraits(.isHeader).padding(.top, 8)
+            Text(title.uppercased()).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .accessibilityAddTraits(.isHeader).padding(.leading, 8)
             VStack(alignment: .leading, spacing: 0, content: content)
+                .padding(.horizontal, 14).padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(white: 0.105), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 }
@@ -2283,6 +2488,29 @@ private struct VideoQualityControls: View {
 }
 
 
+private struct ExposureCompensation: View {
+    let title: String
+    @Binding var bias: Float
+
+    var body: some View {
+        VStack(spacing: 8) {
+            LabeledContent(title, value: String(format: "%+.1f EV", bias)).monospacedDigit()
+            Slider(value: $bias, in: -2...2, step: 0.1)
+                .accessibilityLabel(title)
+                .accessibilityValue(String(format: "%+.1f EV", bias))
+            HStack {
+                Text("−2")
+                Spacer()
+                Button("Reset") { bias = 0 }.frame(minWidth: 60, minHeight: 44)
+                    .disabled(abs(bias) < 0.05)
+                    .accessibilityLabel("Reset " + title + " to zero")
+                Spacer()
+                Text("+2")
+            }.font(.callout)
+        }
+    }
+}
+
 private struct ManualCameraControls: View {
     @ObservedObject var model: CameraViewModel
     let page: CameraToolPage
@@ -2322,18 +2550,10 @@ private struct ManualCameraControls: View {
                 LabeledContent("Actual exposure", value: model.camera.exposureLabel)
 
                 if model.controls.automaticExposure || !model.camera.customExposureAvailable {
-                    HStack {
-                        Text("Brightness")
-                        Slider(value: $model.exposureBias, in: -2...2, step: 0.1).accessibilityLabel("Exposure compensation")
-                    }
-                }
-                if model.canUseFlash {
-                    Picker("Flash", selection: model.controlBinding.flash) {
-                        Text("Off").tag(AVCaptureDevice.FlashMode.off); Text("Auto").tag(AVCaptureDevice.FlashMode.auto); Text("On").tag(AVCaptureDevice.FlashMode.on)
-                    }.pickerStyle(.segmented)
+                    ExposureCompensation(title: "Exposure compensation", bias: $model.exposureBias)
                 }
             } else if page == .color {
-                autoManual("Color", selection: model.controlBinding.automaticWhiteBalance)
+                autoManual("White balance", selection: model.controlBinding.automaticWhiteBalance)
                     .disabled(!model.camera.whiteBalanceAvailable)
                 if !model.controls.automaticWhiteBalance && model.camera.whiteBalanceAvailable {
                     LabeledContent("Temperature", value: "\(Int(model.controls.temperature)) K")
@@ -2357,7 +2577,6 @@ private struct ManualCameraControls: View {
 
             }
 
-            Button("Reset camera controls", action: model.resetControls).buttonStyle(.bordered)
         }.disabled(!model.canConfigure)
     }
 }

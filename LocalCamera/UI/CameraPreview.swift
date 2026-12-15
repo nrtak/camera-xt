@@ -384,10 +384,18 @@ enum CameraChromePolicy {
         !collapsed || !brief || busy || pending
     }
 
+    private static func verticalSwipe(_ translation: CGSize) -> Bool {
+        translation.width.isFinite && translation.height.isFinite &&
+            abs(translation.height) >= 28 && abs(translation.height) > abs(translation.width) * 1.3
+    }
+
+    static func isUpwardSwipe(_ translation: CGSize) -> Bool {
+        verticalSwipe(translation) && translation.height < 0
+    }
+
     static func collapsed(after translation: CGSize, current: Bool, canCollapse: Bool) -> Bool {
-        guard translation.width.isFinite, translation.height.isFinite,
-              abs(translation.height) >= 28, abs(translation.height) > abs(translation.width) * 1.3 else { return current }
-        return translation.height > 0 ? (canCollapse ? true : current) : false
+        guard verticalSwipe(translation) else { return current }
+        return translation.height > 0 ? (canCollapse || current) : false
     }
 }
 
