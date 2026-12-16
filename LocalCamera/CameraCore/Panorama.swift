@@ -258,7 +258,7 @@ final class PanoramaStitcher {
         guard CGImageDestinationFinalize(destination) else { throw PhotoEditError.render }
         var photo = CapturedPhoto(data: data as Data, dimensions: CMVideoDimensions(width: Int32(cg.width), height: Int32(cg.height)))
         photo.lensLabel = strip.label + " · Panorama"
-        photo.warning = "Panorama beta · \(strip.frames) frames · \(cg.width) × \(cg.height). Moving subjects and close foregrounds may show seams."
+        photo.warning = "Panorama · \(strip.frames) frames · \(cg.width) × \(cg.height). Moving subjects and close foregrounds may show seams."
         return photo
     }
 }

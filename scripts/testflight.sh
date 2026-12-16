@@ -58,6 +58,7 @@ xcodebuild -project LocalCamera.xcodeproj -scheme LocalCamera -configuration Rel
   CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}" archive
 xcodebuild -exportArchive -archivePath build/LocalCamera.xcarchive \
   -exportOptionsPlist build/ExportOptions.plist -exportPath build/export
+python3 scripts/check_release.py --export build/export --bundle "$IOS_BUNDLE_ID"
 
 if [[ "${UPLOAD_TO_TESTFLIGHT:-false}" == true ]]; then
   API_KEY_PATH="$HOME/.appstoreconnect/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"

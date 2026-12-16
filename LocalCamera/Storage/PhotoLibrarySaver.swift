@@ -244,18 +244,21 @@ actor CaptureStore {
     private func validPhotoName(_ name: String) -> Bool {
         name.hasSuffix(".photo") && !name.contains("/") && !name.contains("\\") && !name.contains("..")
     }
+    // Automatic maintenance is best effort. An explicit deletion must surface failures.
     private func cleanupCaptureFiles() {
-        // Preserve files if either journal is unreadable. Recent videos retain only their thumbnail.
-        do {
-            let pending = try load("pending.plist", includingPhotos: false)
-            let records = try [pending, load("recent.plist", includingPhotos: false)].compactMap { $0 }
-            let keep = Set(records.flatMap { $0.photos.compactMap(\.fileName) })
-            for url in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-                where (validPhotoName(url.lastPathComponent) && !keep.contains(url.lastPathComponent)) ||
-                      (isManagedMovie(url.lastPathComponent) && url.lastPathComponent != pending?.videoName) {
-                try? FileManager.default.removeItem(at: url)
-            }
-        } catch { }
+        try? removeUnusedCaptureFiles()
+    }
+    private func removeUnusedCaptureFiles() throws {
+        let pending = try load("pending.plist", includingPhotos: false)
+        let recent = try load("recent.plist", includingPhotos: false)
+        let keep = Set([pending, recent].compactMap { $0 }.flatMap { $0.photos.compactMap(\.fileName) })
+        let files = FileManager.default
+        guard files.fileExists(atPath: root.path) else { return }
+        for url in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            where (validPhotoName(url.lastPathComponent) && !keep.contains(url.lastPathComponent)) ||
+                  (isManagedMovie(url.lastPathComponent) && url.lastPathComponent != pending?.videoName) {
+            try files.removeItem(at: url)
+        }
     }
     func discard() throws {
         for name in ["pending.plist", "pending.mov", "copy.mov", "save-receipt.plist"] {
@@ -265,9 +268,11 @@ actor CaptureStore {
         cleanupCaptureFiles()
     }
     func clearRecent() throws {
+        // Refuse a partial clear if the recovery journal cannot be trusted.
+        _ = try load("pending.plist", includingPhotos: false)
         let url = root.appendingPathComponent("recent.plist")
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        cleanupCaptureFiles()
+        try removeUnusedCaptureFiles()
     }
     func availableBytes() -> Int64? {
         try? root.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage

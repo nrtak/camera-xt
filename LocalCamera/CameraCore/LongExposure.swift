@@ -8,7 +8,7 @@ enum LongExposureStyle: String, CaseIterable {
     case sky = "Sky stack", trails = "Star Trails", motion = "Smooth Motion"
     var explanation: String {
         switch self {
-        case .sky: return "Beta: aligns small shifts and averages frames. Use a tripod and a dark, still sky. Field rotation and moving foregrounds are not corrected."
+        case .sky: return "Use a tripod for a clear night sky. Pixda aligns small shifts and averages frames. Stars and moving objects can leave trails."
         case .trails: return "Combines bright pixels across the sequence. Use a fixed tripod. Gaps between still captures may appear in trails. Longer sessions reveal more star movement."
         case .motion: return "Averages a sequence for smoother water and movement. Use a tripod; moving people may appear translucent."
         }

@@ -353,9 +353,6 @@ final class CameraViewModel: ObservableObject {
     @Published private(set) var restoring = true
     @Published private(set) var recent: CaptureStore.Record?
     @Published private(set) var recordingStarted: Date?
-    @Published private(set) var readyMilliseconds: Int?
-    @Published private(set) var lastCaptureMilliseconds: Int?
-    @Published private(set) var lastSaveMilliseconds: Int?
     @Published private(set) var lowStorage = false
     @Published private(set) var recoveryProtected = false
     @Published private(set) var saveNeedsConfirmation = false
@@ -378,7 +375,6 @@ final class CameraViewModel: ObservableObject {
         !busy && !restoring && !recoveryActionRunning && !reviewingBurst &&
             (recoveryReadFailed || panoramaRecovery != nil || pendingPhoto != nil || pendingVideo != nil)
     }
-    private var launchTime = Date()
     private var storageTask: Task<Void, Never>?
     // A changed selection, crop, or composite needs its own recovery checkpoint.
     private var pendingPhotoIsStaged = false
@@ -484,6 +480,7 @@ final class CameraViewModel: ObservableObject {
     }
 
     var canShutter: Bool {
+        guard !browsingPhotos, !clearingRecent else { return false }
         if countdown > 0 { return true }
         if panoramaRunning { return active && !panoramaTakingPhoto && !finishPanoramaRequested }
         if camera.recording { return !busy }
@@ -612,7 +609,11 @@ final class CameraViewModel: ObservableObject {
     let engine = CaptureSessionManager()
     private let saver: PhotoSaving
     private var active = false
-    private var editingPhoto = false
+    private var canResumePreview: Bool {
+        active && permission == .authorized && !browsingPhotos && !reviewingBurst
+    }
+    @Published private var browsingPhotos = false
+    @Published private var clearingRecent = false
     private var requestingPermission = false
     private var lastRearLensID: String?
     private var restoredLens = false
@@ -691,7 +692,7 @@ final class CameraViewModel: ObservableObject {
 
     private func afterControlUpdate(shutter: Bool = false, perform: @escaping (CameraViewModel) -> Void) {
         guard let completion = deferredActions.prepare(shutter: shutter, action: { [weak self] in
-            guard let self, self.active, !self.editingPhoto, self.canConfigure,
+            guard let self, self.active, self.canConfigure,
                   self.camera.running, !self.camera.previewUnavailable else { return }
             perform(self)
         }) else { return }
@@ -836,10 +837,10 @@ final class CameraViewModel: ObservableObject {
             applyControls()
         }
         captureStyle = "Night"
-        modeAdvice = "Night · Beta. Hold still. Matching frames are combined. A reference original is retained."
+        modeAdvice = "Hold still for Night. Pixda combines matching shots and keeps a reference photo."
     }
 
-    var canConfigure: Bool { !busy && !configuring && !hasPendingCapture && !camera.recording }
+    var canConfigure: Bool { !browsingPhotos && !clearingRecent && !busy && !configuring && !hasPendingCapture && !camera.recording }
 
     func activate(_ tool: QuickCaptureTool) {
         guard canConfigure else { return }
@@ -1007,9 +1008,6 @@ final class CameraViewModel: ObservableObject {
            !hasPendingCapture && !busy {
             message = warning
         }
-        if snapshot.running && readyMilliseconds == nil {
-            readyMilliseconds = Int(Date().timeIntervalSince(launchTime) * 1000)
-        }
         if snapshot.recording && recordingStarted == nil { recordingStarted = Date() }
         if !snapshot.recording { recordingStarted = nil }
         camera = snapshot
@@ -1061,8 +1059,8 @@ final class CameraViewModel: ObservableObject {
     }
 
     var selectedLens: CameraLens? { camera.lenses.first { $0.id == camera.selectedID } }
-    var canCapture: Bool { camera.running && !camera.previewUnavailable && !busy && !configuring && !hasPendingCapture && mode == .photo }
-    var canSwitch: Bool { camera.running && !busy && !configuring && !hasPendingCapture && !camera.dualEnabled && !camera.videoMode }
+    var canCapture: Bool { camera.running && !camera.previewUnavailable && canConfigure && mode == .photo }
+    var canSwitch: Bool { camera.running && canConfigure && !camera.dualEnabled && !camera.videoMode }
 
     func setEyeFocus(_ enabled: Bool) {
         guard !busy, !configuring, !hasPendingCapture else { return }
@@ -1073,10 +1071,11 @@ final class CameraViewModel: ObservableObject {
         engine.setEyeFocus(enabled)
     }
 
-    func setPhotoEditorActive(_ value: Bool) {
-        editingPhoto = value
+    func setBrowsingPhotos(_ value: Bool) {
+        guard browsingPhotos != value else { return }
+        browsingPhotos = value
         if value { deferredActions.cancel(); engine.stop() }
-        else if active && permission == .authorized { engine.start() }
+        else if canResumePreview { engine.start() }
     }
 
     func setActive(_ value: Bool) {
@@ -1103,7 +1102,7 @@ final class CameraViewModel: ObservableObject {
         if !value { cancelCountdown() }
         permission = AVCaptureDevice.authorizationStatus(for: .video)
         let processingFrames = captureActivity == .processing && (nightWork != nil || (burstEnabled && busy))
-        if active && permission == .authorized && !editingPhoto && !reviewingBurst && !processingFrames {
+        if canResumePreview && !processingFrames {
             engine.start()
             if !camera.dualEnabled && controlsNeedApply && canConfigure { applyControls() }
         } else { engine.stop() }
@@ -1125,7 +1124,7 @@ final class CameraViewModel: ObservableObject {
         _ = await AVCaptureDevice.requestAccess(for: .video)
         requestingPermission = false
         permission = AVCaptureDevice.authorizationStatus(for: .video)
-        if active && permission == .authorized { engine.start() }
+        if canResumePreview { engine.start() }
     }
 
     func selectZoom(_ choice: ZoomShortcut) {
@@ -1229,14 +1228,12 @@ final class CameraViewModel: ObservableObject {
         }
         message = "Capturing…"
         expectingCaptureProgress = true
-        let captureStarted = ProcessInfo.processInfo.systemUptime
         engine.capture { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 switch result {
                 case .success(let photo):
                     self.expectingCaptureProgress = false
-                    self.lastCaptureMilliseconds = Int((ProcessInfo.processInfo.systemUptime - captureStarted) * 1000)
                     self.pendingPhoto = photo.framed(aspect: self.captureAspect)
                     await self.savePending()
                 case .failure(let error):
@@ -1332,7 +1329,7 @@ final class CameraViewModel: ObservableObject {
                 wake.continuation.finish(); self.panoramaWake = nil
                 self.panoramaReference = nil
                 self.panoramaRunning = false; self.panoramaTakingPhoto = false; self.panoramaPhotoRequested = false; self.nightWork = nil
-                if self.active { self.engine.start() }
+                if self.canResumePreview { self.engine.start() }
             }
             do {
                 guard await withCheckedContinuation({ continuation in self.engine.beginPanorama { continuation.resume(returning: $0) } }) else { throw CameraFailure.unavailable }
@@ -1499,7 +1496,7 @@ final class CameraViewModel: ObservableObject {
                 PanoramaFileStore.remove(directory)
                 self.longExposureDelay?.cancel(); self.longExposureDelay = nil
                 self.nightWork = nil; self.longExposureRunning = false
-                if self.active { self.engine.start() }
+                if self.canResumePreview { self.engine.start() }
             }
             do {
                 guard await withCheckedContinuation({ continuation in self.engine.beginLongExposure { continuation.resume(returning: $0) } }) else { throw CameraFailure.unavailable }
@@ -1554,7 +1551,6 @@ final class CameraViewModel: ObservableObject {
     }
 
     private func captureNight() {
-        let started = ProcessInfo.processInfo.systemUptime
         let work = NightWorkCancellation()
         nightWork = work
         expectingCaptureProgress = true
@@ -1592,9 +1588,8 @@ final class CameraViewModel: ObservableObject {
                     if let photo = await NightPhotoProcessor.process(frames, cancellation: work) {
                         self.pendingPhoto = photo.framed(aspect: self.captureAspect)
                     }
-                    self.lastCaptureMilliseconds = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
                     await self.savePending()
-                    if self.active { self.engine.start() }
+                    if self.canResumePreview { self.engine.start() }
                 }
             }
         }
@@ -1611,7 +1606,7 @@ final class CameraViewModel: ObservableObject {
         burstPreviews = []
         reviewingBurst = false
         await savePending()
-        if active { engine.start() }
+        if canResumePreview { engine.start() }
     }
 
     var canSavePanoramaPhoto: Bool {
@@ -1660,7 +1655,7 @@ final class CameraViewModel: ObservableObject {
         if let journal = panoramaRecovery, !journal.readyToSave {
             busy = true; captureActivity = .processing
             let work = NightWorkCancellation(); nightWork = work
-            defer { nightWork = nil; busy = false; if active { engine.start() } }
+            defer { nightWork = nil; busy = false; if canResumePreview { engine.start() } }
             engine.stop()
             do {
                 var photo = try await PanoramaStitcher.process(files: journal.urls(in: PanoramaFileStore.recoveryDirectory),
@@ -1720,7 +1715,7 @@ final class CameraViewModel: ObservableObject {
                 try await saver.save(rendered)
                 savedMessage = rendered.warning ?? (rendered.companions.isEmpty ? "Saved" : "Saved \(1 + rendered.companions.count) photos")
             } else { return }
-            lastSaveMilliseconds = Int((ProcessInfo.processInfo.systemUptime - saveStarted) * 1000)
+            let lastSaveMilliseconds = Int((ProcessInfo.processInfo.systemUptime - saveStarted) * 1000)
             CameraDiagnostics.shared.record(.saved, value: lastSaveMilliseconds)
             // If this tiny receipt fails, the pre-save attempt remains ambiguous
             // on relaunch. Never interpret that as permission to save twice.
@@ -1829,11 +1824,22 @@ final class CameraViewModel: ObservableObject {
         try await store.load("recent.plist")
     }
 
-    func clearRecent() async {
+    func clearRecent() async -> Bool {
+        guard canConfigure else { return false }
+        clearingRecent = true
+        defer { clearingRecent = false }
         do {
             try await store.clearRecent()
-            recent = nil; lastSavedThumbnail = nil; lastSavedPhotoCount = 0
-        } catch { message = "Could not clear the local recent preview." }
+            recent = nil
+            lastSavedThumbnail = nil
+            lastSavedPhotoCount = 0
+            return true
+        } catch {
+            // The journal may be gone even if removal of a file failed.
+            recent = try? await store.load("recent.plist", includingPhotos: false)
+            await updateRecentThumbnail()
+            return false
+        }
     }
 
     func setDualBrightness(_ value: Float, index: Int) {
@@ -1860,7 +1866,7 @@ final class CameraViewModel: ObservableObject {
             } catch { message = "Could not discard the recovery copy. Try again." }
             busy = false
             self.restoreSetupIfReady()
-            if active { engine.start() }
+            if canResumePreview { engine.start() }
         }
     }
 }

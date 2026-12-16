@@ -68,15 +68,20 @@ final class CameraDiagnostics {
         }
     }
 
-    func clear() async {
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    func clear() async -> Bool {
+        await withCheckedContinuation { continuation in
             queue.async {
-                self.loaded = true; self.history = CameraDiagnosticHistory()
                 do {
-                    if FileManager.default.fileExists(atPath: self.file.path) { try FileManager.default.removeItem(at: self.file) }
+                    if FileManager.default.fileExists(atPath: self.file.path) {
+                        try FileManager.default.removeItem(at: self.file)
+                    }
+                    self.loaded = true
+                    self.history = CameraDiagnosticHistory()
                     self.storageAvailable = true
-                } catch { self.storageAvailable = false }
-                continuation.resume()
+                    continuation.resume(returning: true)
+                } catch {
+                    continuation.resume(returning: false)
+                }
             }
         }
     }

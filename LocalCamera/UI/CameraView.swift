@@ -63,11 +63,9 @@ struct CameraView: View {
     @AppStorage("camera.pin2") private var pin2 = "Timer"
     @AppStorage("camera.pin3") private var pin3 = "Shot styles"
     @AppStorage("camera.captureDetails") private var showCaptureDetails = false
-    @State private var checkIndex = 0
-    @State private var passedChecks: Set<Int> = []
-    @State private var diagnosticsBaseline: UInt64?
-    @State private var diagnosticsPeak: UInt64 = 0
-    @State private var diagnosticsBatteryBaseline: Float?
+    @AppStorage("pixda.dualTipDismissed") private var dualTipDismissed = false
+    @State private var showSupport = false
+    @State private var showLibrary = false
     @State private var confirmDiscard = false
     @AppStorage("camera.showsGrid") private var showsGrid = true
     @State private var toolPath: [CameraToolPage] = []
@@ -290,16 +288,28 @@ struct CameraView: View {
                 }
             }
 
-            VStack(spacing: 12) {
-                ZStack(alignment: .trailing) {
-                    Color.clear.allowsHitTesting(false)
-                    if !panelOpen && (model.permission != .authorized || (model.camera.message != nil && (!model.camera.running || model.camera.previewUnavailable))) {
-                        cameraNotice.padding(.horizontal, 24).frame(maxWidth: .infinity)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if !panelOpen, model.camera.message != nil, !model.camera.running || model.camera.previewUnavailable {
+                cameraNotice.padding(.horizontal, 24).frame(maxWidth: .infinity)
             }
         }
+    }
+
+    // Keep permission, help and recovery actions reachable on small screens and at large text sizes.
+    private var cameraAccess: some View {
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(spacing: 16) {
+                    cameraNotice
+                    if model.canUseRecovery {
+                        if let message = model.message { Text(message).font(.callout) }
+                        saveRecovery
+                    }
+                }
+                .padding(20)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height)
+            }
+        }
+        .background(Color.black.ignoresSafeArea())
     }
 
     private func cameraPresentation(landscape: Bool) -> some View {
@@ -325,7 +335,7 @@ struct CameraView: View {
                     }.accessibilityHidden(true)
                     Group {
                         if showsRecent, let recent = model.recent {
-                            RecentCaptureLoader(model: model, close: { showsRecent = false }).id(recent.date)
+                            RecentCaptureLoader(model: model, close: { showsRecent = false }, browse: browsePhotos).id(recent.date)
                                 .background(menuBackground, in: RoundedRectangle(cornerRadius: 12))
                         } else if model.reviewingBurst {
                             BurstReview(model: model)
@@ -401,7 +411,8 @@ struct CameraView: View {
 
     private func cameraCaptureChanges(landscape: Bool) -> some View {
         cameraLayoutPreferences(landscape: landscape)
-        .onChange(of: model.camera.dualEnabled) { _, _ in
+        .onChange(of: model.camera.dualEnabled) { _, enabled in
+            if enabled { dualTipDismissed = true }
             if showsCaptureInfo { toolPath = [] }
             expandedCompanion = false
             selectedDualIndex = enlargedDualIndex ?? 0
@@ -464,7 +475,10 @@ struct CameraView: View {
     }
 
     private func cameraScreen(landscape: Bool) -> some View {
-        cameraInteraction(landscape: landscape)
+        ZStack {
+            if model.permission == .authorized { cameraInteraction(landscape: landscape) }
+            else { cameraAccess }
+        }
         .onDisappear { dismissControlHint(); zoomDismissTask?.cancel(); closeBrightness(); model.setActive(false) }
         .sheet(isPresented: Binding(get: { !panelOpen && ((showsZoom && compactZoomPresentation && pinchStart == nil) || (brightnessTarget != nil && compactBrightnessPresentation)) }, set: { open in
             if !open { showsZoom = false; zoomDismissTask?.cancel(); closeBrightness() }
@@ -490,18 +504,31 @@ struct CameraView: View {
         .task {
             model.setActive(scenePhase == .active)
         }
+        .onChange(of: model.permission) { _, permission in
+            if permission != .authorized {
+                showLibrary = false
+                showsRecent = false
+                showsCaptureInfo = false
+                closeBrightness()
+                showsZoom = false
+            }
+        }
         .onChange(of: scenePhase) {
             if scenePhase != .active { dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel() }
             if $0 == .background { model.enteredBackground() }
             model.setActive($0 == .active)
         }
+        .sheet(isPresented: $showSupport) {
+            PixdaHelpSheet(model: model)
+        }
+        .sheet(isPresented: $showLibrary, onDismiss: { model.setBrowsingPhotos(false) }) {
+            LibraryReview()
+                .onAppear { model.setBrowsingPhotos(true) }
+        }
         .confirmationDialog("This capture may already be saved", isPresented: $confirmDuplicateSave, titleVisibility: .visible) {
-            Button("Open Photos to check") {
-                if let url = URL(string: "photos-redirect://") { UIApplication.shared.open(url) }
-            }
             Button("Save another copy") { Task { await model.retrySave(confirmPossibleDuplicate: true) } }
             Button("Cancel", role: .cancel) { }
-        } message: { Text("The previous save was interrupted before its result could be confirmed. Saving again may create a duplicate.") }
+        } message: { Text("Check the Photos app for this capture first. If it’s already there, cancel and discard the local recovery copy. Saving again may create a duplicate.") }
         .confirmationDialog("Discard the unsaved capture?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard capture", role: .destructive, action: model.discard)
         }
@@ -872,7 +899,7 @@ struct CameraView: View {
         .buttonStyle(.plain)
         .accessibilityLabel("Camera arrangement")
         .accessibilityValue(current.rawValue)
-        .accessibilityHint("Switch to " + next.rawValue)
+        .accessibilityHint(next == .dual ? "Use the Main and Ultra Wide cameras together" : "Return to one camera")
         .disabled(!model.canConfigure || !model.camera.running || panelOpen || !model.supportsArrangement(next))
     }
 
@@ -1065,8 +1092,24 @@ struct CameraView: View {
         }
     }
 
+    private var showDualTip: Bool {
+        !dualTipDismissed && !showLibrary && !showSupport && chromeVisible && !showsZoom && brightnessTarget == nil &&
+        model.permission == .authorized && model.canCapture &&
+        model.camera.dualAvailable && model.cameraArrangement == .single && !model.panoramaSelected &&
+        model.message == nil && model.modeAdvice == nil && model.sceneAdvice == nil &&
+        !model.lowStorage && !model.camera.cooling && controlHint == nil && transitionLabel == nil
+    }
+
     private var captureStatus: some View {
         VStack(spacing: 12) {
+            if showDualTip {
+                DualCameraTip(dismissed: $dualTipDismissed)
+                    .task {
+                        guard !UIAccessibility.isVoiceOverRunning else { return }
+                        do { try await Task.sleep(for: .seconds(7)) } catch { return }
+                        if !Task.isCancelled { dualTipDismissed = true }
+                    }
+            }
             if let controlHint {
                 Button(action: dismissControlHint) {
                     Label(controlHint, systemImage: "info.circle")
@@ -1366,24 +1409,26 @@ struct CameraView: View {
     }
 
     private var cameraNotice: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 10) {
             Image(systemName: "camera").font(.largeTitle)
             if model.permission == .authorized {
                 Text(model.camera.message ?? "Camera unavailable.")
-                Button("Retry camera") { model.engine.restartPreview() }.disabled(model.busy || model.camera.recording)
+                Button("Retry camera") { model.engine.restartPreview() }.frame(minHeight: 44).disabled(model.busy || model.camera.recording)
             } else {
-                Text("Camera access lets you preview and take photos on this iPhone.")
+                Text("Allow camera access to take photos and record video.")
                 if model.permission == .notDetermined {
-                    Button("Enable camera") { Task { await model.requestCamera() } }
+                    Button("Enable camera") { Task { await model.requestCamera() } }.frame(minHeight: 44)
                 } else if model.permission == .restricted {
                     Text("Camera access is restricted on this device.")
                 } else {
-                    Button("Open Settings", action: openSettings)
+                    Button("Open Settings", action: openSettings).frame(minHeight: 44)
                 }
             }
+            Button("Privacy & support") { showSupport = true }
+                .frame(minHeight: 44)
         }
         .multilineTextAlignment(.center)
-        .padding(24)
+        .padding(16)
         .background(menuBackground, in: RoundedRectangle(cornerRadius: 12))
     }
 
@@ -1467,10 +1512,18 @@ struct CameraView: View {
         .simultaneousGesture(chromeSwipe)
     }
 
+    private func browsePhotos() {
+        guard model.canConfigure else { return }
+        showsRecent = false
+        showsZoom = false
+        closeBrightness()
+        showLibrary = true
+    }
+
     private var libraryControl: some View {
         Button {
             if model.recent != nil { showsCaptureInfo = false; showsRecent = true }
-            else { openPhotos() }
+            else { browsePhotos() }
         } label: {
             VStack(spacing: 3) {
                 ZStack(alignment: .bottomTrailing) {
@@ -1500,8 +1553,8 @@ struct CameraView: View {
                 }
             }
         }
-        .accessibilityLabel(model.recent == nil ? "Open Photos" : "Review last saved capture")
-        .buttonStyle(hintStyle(model.recent == nil ? "Open your Photos library" : "Review your last saved capture"))
+        .accessibilityLabel(model.recent == nil ? "Browse photos" : "Review last saved capture")
+        .buttonStyle(hintStyle(model.recent == nil ? "Choose a photo to view" : "Review your last saved capture"))
         .disabled(!model.canConfigure)
     }
 
@@ -1534,7 +1587,7 @@ struct CameraView: View {
     private var shutterLabel: String {
         if model.countdown > 0 { return "Cancel timer" }
         if model.panoramaRunning { return model.panoramaMethod == .sweep ? "Finish panorama" : "Add panorama photo" }
-        if model.mode == .photo { return model.panoramaSelected ? "Start panorama" : "Take photo" }
+        if model.mode == .photo { return model.panoramaSelected ? "Start panorama" : (model.camera.dualEnabled ? "Take photos with both cameras" : "Take photo") }
         return model.camera.recording ? "Stop recording" : "Start recording"
     }
 
@@ -1650,7 +1703,10 @@ struct CameraView: View {
         if model.canSavePanoramaPhoto {
             Button("Save available photo") { Task { await model.saveAvailablePanoramaPhoto() } }
         }
-        Button("Settings", action: openSettings)
+        Button("iPhone Settings", action: openSettings)
+        if model.permission == .authorized {
+            Button("Help") { showSupport = true }
+        }
         Button("Discard", role: .destructive) { confirmDiscard = true }
     }
 
@@ -1862,7 +1918,7 @@ struct CameraView: View {
                     model.setNightEnabled(!on)
                     showsCaptureInfo = false
                 } else { useTool(on ? .automatic : .night) }
-            }.accessibilityHint("Night beta combines several photos. Hold still during capture.")
+            }.accessibilityHint("Night combines several photos. Hold still during capture.")
         case .action, .bestShot:
             let action = item == .action
             let on = action ? model.captureStyle == "Action" : model.captureStyle == "Auto" && model.burstEnabled
@@ -1929,8 +1985,8 @@ struct CameraView: View {
                     CameraSegments("Sweep direction", selection: $model.panoramaDirection,
                                    values: PanoramaDirection.allCases) { $0.rawValue }
                     Text(model.panoramaMethod.instructions)
-                    Text("Beta: saves JPEG panoramas separately for each lens. Capture is limited to 36 photos (45 seconds for Sweep, 3 minutes for Stitch); stitching runs one lens at a time afterward. Up to 32 MP per result, depending on sweep and cropping. Not a 360° capture. Moving subjects, close objects and large turns may show seams.").font(.caption)
-                    Text("Accepted shots stay on this iPhone until saved or discarded. In Dual, a failed view keeps a reference photo while the successful panorama is retained.").font(.caption)
+                    Text("Sweep for up to 45 seconds or use Stitch for up to 3 minutes. Both stop at 36 shots. Keep a steady pace and avoid nearby moving subjects to reduce seams.").font(.caption)
+                    Text("Pixda saves a JPEG for each lens. If one view can’t be stitched, you’ll get a reference photo for that lens. Accepted shots stay on this iPhone until saved or discarded.").font(.caption)
                     Button("Use panorama") { model.enablePanorama(); showsCaptureInfo = false }
                         .buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(!model.canConfigure || model.mode != .photo)
                 }
@@ -1958,7 +2014,8 @@ struct CameraView: View {
                 }
             case .rescue:
                 PhotoRescueView()
-            case .gallery: CameraDesignGallery()
+            case .privacy: PixdaPrivacyView()
+            case .support: PixdaSupportView()
             case .guides:
                 CompactToolLayout {
                     CameraSegments("Viewfinder guide", selection: Binding(get: { model.camera.analysisMode },
@@ -2037,12 +2094,21 @@ struct CameraView: View {
                 preference("Tool explanations", icon: "questionmark.circle", isOn: $showHelp)
                 preference("Photo details", icon: "photo", isOn: $showCaptureDetails)
             }
+            CameraSettingsSection("Storage") {
+                RecentCaptureSettings(model: model)
+            }
             CameraSettingsSection("Support") {
+                settingsLink("Help & contact", icon: "questionmark.circle") { toolPath.append(.support) }
+                settingsLink("Privacy policy", icon: "hand.raised") { toolPath.append(.privacy) }
                 settingsLink("About Pixda", icon: "info.circle") { toolPath.append(.details) }
-                settingsLink("Device health & testing", icon: "checklist") { toolPath.append(.checks) }
-                Button("Clear recent preview") { Task { await model.clearRecent() } }.frame(minHeight: 48)
-                    .disabled(model.recent == nil || !model.canConfigure)
-                    .accessibilityHint("Keeps your photos and unsaved captures")
+            }
+            CameraSettingsSection("Troubleshooting") {
+                Button {
+                    model.engine.restartPreview()
+                    showsCaptureInfo = false
+                } label: {
+                    Label("Restart camera preview", systemImage: "arrow.clockwise").frame(minHeight: 48)
+                }.disabled(!model.canConfigure || model.permission != .authorized)
                 if hasAdjustments {
                     Button("Reset camera controls", action: model.resetControls).frame(minHeight: 48)
                         .disabled(!model.canConfigure)
@@ -2084,7 +2150,7 @@ struct CameraView: View {
                 Text("Fast takes both views close together. Detail waits for the main photo to finish before taking the ultra-wide photo. Moving subjects may change position between photos.").font(.footnote)
             }
             if model.camera.dualEnabled {
-                Toggle("Night · Beta", isOn: Binding(get: { model.captureStyle == "Night" }, set: model.setNightEnabled))
+                Toggle("Night", isOn: Binding(get: { model.captureStyle == "Night" }, set: model.setNightEnabled))
                     .disabled(!model.canConfigure)
                 if model.captureStyle == "Night" {
                     Text("Hold still. Reference originals are saved too.").font(.footnote)
@@ -2101,7 +2167,7 @@ struct CameraView: View {
             } else {
             featureButton("Automatic", icon: "camera", detail: "Standard single shot with your current camera adjustments") { useTool(.automatic) }
             featureButton("Action burst", icon: "figure.run", detail: "Fast shutter and 3 photos. Needs good light.") { useTool(.action) }
-            featureButton("Night · Beta", icon: "moon", detail: "Align matching frames; preserve a reference original. Best for still scenes.") { useTool(.night) }
+            featureButton("Night", icon: "moon", detail: "Combine matching shots and keep a reference photo. Best for still scenes.") { useTool(.night) }
             featureButton("Best Shot", icon: "square.stack", detail: "Take 3 photos, then choose your favorite") { useTool(.burst) }
             }
         case .focus:
@@ -2119,7 +2185,7 @@ struct CameraView: View {
             }.buttonStyle(.bordered).disabled(!model.canConfigure)
                 .accessibilityHint("Restores autofocus and centers automatic metering. Keeps framing, manual exposure, white balance and shot style.")
             if supportsEyeFocusTools {
-                featureButton(model.camera.eyeFocusEnabled ? "Turn off eye focus" : "Eye focus · Beta", icon: "eye", detail: "Follows an eye on the largest face in rear Photo mode.") {
+                featureButton(model.camera.eyeFocusEnabled ? "Turn off eye focus" : "Eye focus", icon: "eye", detail: "Follows an eye on the largest face in rear Photo mode.") {
                     if model.camera.eyeFocusEnabled { model.setEyeFocus(false) } else { useTool(.eye) }
                 }
             }
@@ -2140,35 +2206,14 @@ struct CameraView: View {
                 shortcutPicker("Third", selection: $pin3, excluding: [pin1, pin2])
             }
             Text("Pinned tools appear below the grid in Quick controls when available.").font(.footnote)
-        case .checks:
-            Text("iPhone beta checks").font(.headline)
-            Button("Restart camera preview") { model.engine.restartPreview() }
-                .frame(minHeight: 44).disabled(!model.canConfigure || model.camera.recording)
-            Text("Use if the image has frozen. Restart is unavailable during capture or recording.").font(.caption)
-            DeviceDiagnosticsView(peak: $diagnosticsPeak, baseline: $diagnosticsBaseline, batteryBaseline: $diagnosticsBatteryBaseline)
-            if let value = model.lastCaptureMilliseconds { Text("Last capture processing: \(value) ms").font(.caption) }
-            if let value = model.lastSaveMilliseconds { Text("Last save: \(value) ms").font(.caption) }
-            Text("Timings stay on this device for this session. Capture processing is not shutter lag; memory and responsiveness need device profiling.").font(.caption)
-            Text("\(passedChecks.count) of \(deviceChecks.count) marked passed this session").font(.caption)
-            Text(deviceChecks[checkIndex]).fixedSize(horizontal: false, vertical: true)
-            Button("Mark passed and next") {
-                passedChecks.insert(checkIndex)
-                checkIndex = (checkIndex + 1) % deviceChecks.count
-            }.buttonStyle(.borderedProminent).foregroundStyle(.black)
-            Button("Not passed / skip") {
-                passedChecks.remove(checkIndex)
-                checkIndex = (checkIndex + 1) % deviceChecks.count
-            }.buttonStyle(.bordered)
-            Button("Reset checklist") { passedChecks = []; checkIndex = 0 }
-            Text("Mark a check only after testing it. No results are uploaded.").font(.footnote)
         case .details:
             LabeledContent("Version", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown")
             LabeledContent("Build", value: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "Unknown")
-            Text("\(originalAspectLabel) is the original photo ratio: the whole camera frame, without cropping. 1:1 and 16:9 preview the crop that will be saved. Ratios are named with the longer side first in either orientation. Video uses its recording format; panoramas keep their own framing.").font(.caption)
-            Text("Zoom shortcuts follow this phone’s lenses and reported sensor-crop capabilities. Intermediate zoom can crop or enlarge the image; greater magnification does not always mean more detail.").font(.caption)
+            Text("\(originalAspectLabel) shows the whole photo frame. Square and 16:9 show the crop that will be saved. Video and panoramas use their own framing.").font(.caption)
+            Text("Zoom choices depend on your iPhone. Digital zoom can crop the image and reduce detail.").font(.caption)
             LabeledContent("Capture status", value: model.shutterStatus)
             LabeledContent("Mode", value: model.panoramaSelected ? "Panorama" : model.mode.rawValue)
-            if model.captureStyle == "Night" { Text("Night is experimental: up to four frames for Single Photo or three pairs for Dual Shot, at up to 12 MP per frame. Changed or blurred frames are rejected. Merged views and reference originals are saved; unsuitable sequences keep originals.").font(.caption) }
+            if model.captureStyle == "Night" { Text("Night combines up to four frames in Single or three pairs in Dual. If the camera or subject moves too much, Pixda keeps the reference shots.").font(.caption) }
             LabeledContent("Lens", value: model.selectedLens?.name ?? "Unavailable")
             LabeledContent("Resolution", value: model.mode == .photo ? model.camera.resolution : model.camera.videoLabel)
             if let recent = model.recent, !recent.photos.isEmpty {
@@ -2177,8 +2222,6 @@ struct CameraView: View {
                     LabeledContent("Last \(photo.label)", value: "\(photo.width) × \(photo.height)")
                 }
             }
-            if let latency = model.readyMilliseconds { LabeledContent("Camera ready", value: "\(latency) ms after opening") }
-            Text("Readiness is measured locally; shutter response still needs a device test.").font(.caption)
             LabeledContent("Exposure", value: model.camera.exposureLabel)
             LabeledContent("Focus", value: model.camera.focusLabel)
         default: EmptyView()
@@ -2204,7 +2247,7 @@ struct CameraView: View {
         switch title {
         case "Automatic": return !model.camera.dualEnabled && model.mode == .photo && model.captureStyle == "Auto" && !model.burstEnabled
         case "Action burst": return model.captureStyle == "Action"
-        case "Night · Beta": return model.captureStyle == "Night"
+        case "Night": return model.captureStyle == "Night"
         case "Best Shot": return model.burstEnabled && model.captureStyle == "Auto"
         case "Dual Shot": return model.camera.dualEnabled
         default: return title.hasPrefix("Turn off")
@@ -2219,42 +2262,6 @@ struct CameraView: View {
             }.pickerStyle(.menu).labelsHidden()
         }
     }
-    private let deviceChecks = [
-        "Layout: check Photo, Pano and Video with controls shown and collapsed. Global controls appear once at the top; modes and shutter stay at the bottom. In Dual, use each lens chip to adjust that camera and test all four inset corners.",
-        "Hold Flash to see its explanation. Hold Quick controls to customize the toolbar. Verify that a short tap still opens the controls and that VoiceOver announces both actions.",
-        "Focus lock: hold to lock focus separately on each supported Dual lens. Rotate the phone: the lock indicator must remain accurate. Tap one lock to resume autofocus on that lens only, leaving the other lens and brightness unchanged. Fixed-focus lenses must not offer Unlock.",
-        "Overlays: aim at bright white and dark scenes. Check that controls and messages remain readable without broad black panels covering either preview. Check the panorama guidance overlay. Collapse and restore controls; capture failures and recording state must remain visible.",
-        "Endurance: run 10 rounds of Photo → Dual → Panorama → Video → Photo. Take one photo or pair in each photo mode and a 10-second video. Finish each save before switching. Export diagnostics if the preview freezes or the app closes; after relaunch, export before repeating the test.",
-        "Recovery: lock and unlock the phone, open Photos and return, and interrupt with a phone call while idle. Repeat during capture and recording. The camera must remain off in the background, must not restart an interrupted recording, and must preserve unsaved captures. Never force-close during a save unless testing recovery with disposable photos.",
-        "Quality: use a stationary detailed scene in daylight and low light. From the same position, compare Single, Dual Fast and Dual Detail for both lenses, then Sweep and Stitch panoramas. Check pixel dimensions in Photos, sharpness at equal magnification, color, highlights, seams and ghosting. Repeat each setup three times. Keep original files; a larger pixel count alone is not proof of better quality.",
-        "Layout: verify the shutter stays in place when switching Single/Dual, Photo/Video and opening menus. Tapping the selected Photo tab must keep Dual Shot active. Then take 20 Single photos, 20 Fast pairs and 10 Detail pairs; switch modes between groups. Rotate both ways and review each pair. Check for missed captures, mismatched lenses, freezes and save failures.",
-        "Resources: open this panel for a baseline, close it, take repeated captures, then reopen it. Compare memory after processing settles. Repeat unplugged for battery/heat checks. Background the app: the camera indicator should turn off, with no active analysis. Use device profiling for capture-time peaks.",
-        "Accessibility: use VoiceOver and the largest text sizes in portrait and both landscapes. Check the Single/Dual switch, shutter, timer, each lens, focus lock, all menus and saved-photo comparison. Check Increase Contrast and Reduce Transparency too.",
-        "Night: compare fine text, faces, highlights and moving subjects against Single Auto and Apple Camera. Check the saved reference for each lens. Reject results with blur, ghosting or color shifts.",
-        "Night: test Single and Dual, interrupt during capture, deny Photos access, and repeat pairs. Verify originals survive interruption and each saved view is correctly labeled.",
-        "Framing: place recognizable objects near all four corners. Uncropped Photo, Video and both Dual layouts must show the complete frame. Select Square and 16:9 in Photo; compare every preview edge with each saved crop, including rotated shots, Burst, Night and Long exposure. Verify focus follows taps in the visible image and zoom controls never focus the camera.",
-        "Take repeated photos with guides off, then Histogram, Highlights and Focus Peaking. Check responsiveness, warmth and memory in a device profiling session.",
-        "Rotate both ways in Single, Dual Fast, Dual Detail, Night and Video. Check upright previews, saved photos/videos, focus targets and guides. Rotate during a Night sequence or recording: its saved orientation must stay fixed. Check rotation lock, larger text and the fixed-layout setting.",
-        "Check the zoom row against this phone’s native lens and sensor-crop choices. Test larger text and landscape without clipped controls.",
-        "Pinch both Dual Shot previews separately. Confirm the selected border and slider identify the same camera, and hold-versus-tap does not change lenses unexpectedly.",
-        "In good light, photograph the same distant subject in Single Photo, Dual Fast, and Dual Detail. Compare main-camera sharpness in Photos at the same scale.",
-        "In Dual Shot, tap focus and adjust brightness on each preview. Enlarge each view and move the inset. Confirm focus and brightness stay unchanged.",
-        "Take five Fast pairs and five Detail pairs. Confirm both photos save for each successful pair, with correct labels and visible progress.",
-        "Repeat at a close distance and in low light. Compare shutter speed and ISO in local photo details; check focus and motion blur separately.",
-        "Background the app during Detail capture, then return. Confirm it recovers and clearly reports any partial capture or pending save.",
-        "Switch lenses, front/rear, Photo/Video, and Fast/Detail repeatedly. Confirm previews resume without freezes or crashes.",
-        "With Photos access denied, capture a photo. Confirm retry/recovery works after restoring permission; ensure no duplicate save.",
-        "Try larger text, VoiceOver, and increased contrast. Check every control is reachable and selected states are announced.",
-        "During normal extended use, check responsiveness and any warm-device fallback. Do not deliberately overheat the phone."
-    ]
-
-    private func openPhotos() {
-        guard let url = URL(string: "photos-redirect://") else { return }
-        openURL(url) { accepted in
-            if !accepted { model.message = "Open Photos from your Home Screen to see your library." }
-        }
-    }
-
     private func openSettings() {
         if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
     }
@@ -2334,11 +2341,11 @@ enum ToolbarItemChoice: String, CaseIterable {
 private enum CameraToolPage: String, Hashable {
     case toolbar = "Customize toolbar"
     case captureSettings = "Capture settings"
-    case shortcuts = "Camera shortcuts", checks = "Device health & testing"
+    case shortcuts = "Camera shortcuts", support = "Help & contact", privacy = "Privacy policy"
     case guides = "Viewfinder guides"
     case shoot = "Shot styles", focus = "Focus & depth", timer = "Timer", video = "Video quality"
     case panorama = "Panorama", longExposure = "Long exposure", rescue = "Photo Rescue", preferences = "App settings"
-    case exposure = "Exposure", color = "Color", manualFocus = "Manual focus", details = "Info", gallery = "Design Preview"
+    case exposure = "Exposure", color = "Color", manualFocus = "Manual focus", details = "Info"
     // Raw values also identify previously saved pins.
     var title: String {
         switch self {
@@ -2357,7 +2364,8 @@ private enum CameraToolPage: String, Hashable {
         case .toolbar: return "line.3.horizontal.decrease"
         case .captureSettings: return "camera.aperture"
         case .shortcuts: return "pin"
-        case .checks: return "checklist"
+        case .support: return "questionmark.circle"
+        case .privacy: return "hand.raised"
         case .guides: return "waveform.path"
         case .shoot: return "camera"
         case .focus, .manualFocus: return "viewfinder"
@@ -2370,7 +2378,6 @@ private enum CameraToolPage: String, Hashable {
         case .exposure: return "sun.max"
         case .color: return "paintpalette"
         case .details: return "info.circle"
-        case .gallery: return "photo.on.rectangle"
         }
     }
 }
@@ -2463,8 +2470,6 @@ private struct CompactToolLayout<Content: View>: View {
     }
 }
 
-// The original reference is bundled locally so design review works offline.
-// These images are illustrations, never representations of active camera settings.
 private struct PhotoRescueView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = PhotoRescueModel()
@@ -2692,146 +2697,16 @@ private struct BurstReview: View {
     }
 }
 
-private struct CameraDesignScreen: Identifiable {
-    let id: Int
-    let title: String
-    let note: String
-    let rect: CGRect
-
-    var image: UIImage? {
-        guard let source = UIImage(named: "DesignReference")?.cgImage else { return nil }
-        let scaleX = CGFloat(source.width) / 1448
-        let scaleY = CGFloat(source.height) / 1086
-        let crop = CGRect(x: rect.minX * scaleX, y: rect.minY * scaleY,
-                          width: rect.width * scaleX, height: rect.height * scaleY)
-        guard let result = source.cropping(to: crop) else { return nil }
-        return UIImage(cgImage: result)
-    }
-
-    static let all: [CameraDesignScreen] = [
-        .init(id: 0, title: "Photo", note: "Visual target. The working camera supports basic still capture; the format, resolution and HDR values here are examples.", rect: CGRect(x: 24, y: 5, width: 286, height: 535)),
-        .init(id: 1, title: "Video", note: "Visual target. The working camera now records video; this mockup illustrates additional controls and layout ideas.", rect: CGRect(x: 329, y: 5, width: 281, height: 535)),
-        .init(id: 2, title: "Action", note: "Proposed action mode. Subject tracking is not implemented.", rect: CGRect(x: 618, y: 5, width: 278, height: 535)),
-        .init(id: 3, title: "Night", note: "Proposed night mode. Long-exposure processing and RAW controls are not implemented.", rect: CGRect(x: 904, y: 5, width: 274, height: 535)),
-        .init(id: 4, title: "Portrait", note: "Proposed portrait mode. Depth effects and lighting controls are not implemented.", rect: CGRect(x: 1188, y: 5, width: 244, height: 535)),
-        .init(id: 5, title: "Photo Controls", note: "Proposed photo control drawer. This reference includes future controls beyond the current grid toggle.", rect: CGRect(x: 22, y: 573, width: 286, height: 476)),
-        .init(id: 6, title: "Video Controls", note: "Proposed video control drawer. These recording and audio settings are illustrative.", rect: CGRect(x: 327, y: 573, width: 282, height: 476)),
-        .init(id: 7, title: "Capture Info", note: "Proposed expanded capture information. The working Capture Info sheet currently shows mode, lens and photo dimensions.", rect: CGRect(x: 616, y: 573, width: 277, height: 476)),
-        .init(id: 8, title: "Settings", note: "Proposed settings navigation. These categories are design references, not available features.", rect: CGRect(x: 902, y: 573, width: 280, height: 476)),
-        .init(id: 9, title: "Gallery", note: "Proposed gallery and photo details. An in-app gallery and editing tools are not implemented.", rect: CGRect(x: 1184, y: 573, width: 250, height: 476))
-    ]
-}
-
-private struct CameraDesignGallery: View {
-    @State private var selectedScreen: Int?
-    @State private var showsCompleteReference = false
-    var body: some View {
-        VStack(spacing: 8) {
-            if selectedScreen != nil || showsCompleteReference {
-                Button("Back to design gallery") { selectedScreen = nil; showsCompleteReference = false }
-                    .frame(minHeight: 44)
-            }
-            if let selectedScreen {
-                CameraDesignDetail(initialSelection: selectedScreen)
-            } else if showsCompleteReference {
-                ScrollView {
-                    Image("DesignReference").resizable().scaledToFit()
-                        .accessibilityLabel("Original camera mockup sheet with ten proposed screens")
-                    Text("Design reference only · not a screenshot of the current app").font(.footnote).padding()
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text("Original design mockups").font(.title2.bold())
-                        Text("Static design references; the controls and values shown are illustrative.")
-                            .font(.subheadline)
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145))], spacing: 16) {
-                            ForEach(CameraDesignScreen.all) { screen in
-                                Button { selectedScreen = screen.id } label: {
-                                    VStack {
-                                        CameraDesignImage(screen: screen).frame(height: 180)
-                                        Text(screen.title).font(.headline)
-                                    }.frame(maxWidth: .infinity).padding(8)
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                        Button("View complete reference sheet") { showsCompleteReference = true }.frame(minHeight: 44)
-                    }.padding()
-                }
-            }
-        }
-    }
-}
-
-private struct CameraDesignImage: View {
-    let screen: CameraDesignScreen
-    var body: some View {
-        if let image = screen.image {
-            Image(uiImage: image)
-                .resizable().scaledToFit()
-                .accessibilityLabel("\(screen.title) original mockup")
-        } else {
-            ContentUnavailableView("Reference unavailable", systemImage: "photo")
-        }
-    }
-}
-
-private struct CameraDesignDetail: View {
-    @State private var selection: Int
-
-    init(initialSelection: Int) {
-        _selection = State(initialValue: initialSelection)
-    }
-
-    var body: some View {
-        VStack(spacing: 10) {
-            Text("DESIGN PREVIEW · NOT LIVE")
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 14).padding(.vertical, 8)
-                .background(CameraAppearance.selection.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
-            TabView(selection: $selection) {
-                ForEach(CameraDesignScreen.all) { screen in
-                    ScrollView {
-                        VStack(spacing: 14) {
-                            CameraDesignImage(screen: screen)
-                                .frame(maxHeight: 620)
-                            Text(screen.note)
-                                .font(.subheadline)
-                                .multilineTextAlignment(.center)
-                        }
-                        .padding(.horizontal, 20).padding(.bottom, 35)
-                    }
-                    .tag(screen.id)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            HStack {
-                Button("Previous") { selection -= 1 }.disabled(selection == 0)
-                Spacer()
-                Text("\(selection + 1) of \(CameraDesignScreen.all.count)")
-                    .font(.caption).monospacedDigit()
-                Spacer()
-                Button("Next") { selection += 1 }.disabled(selection == CameraDesignScreen.all.count - 1)
-            }
-            .padding(.horizontal, 20).padding(.bottom, 12)
-        }
-        .padding(.top, 12)
-        .navigationTitle(CameraDesignScreen.all[selection].title)
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
-
 private struct RecentCaptureLoader: View {
     @ObservedObject var model: CameraViewModel
-    @Environment(\.openURL) private var openURL
     let close: () -> Void
+    let browse: () -> Void
     @State private var record: CaptureStore.Record?
     @State private var failed = false
     @State private var attempt = 0
     var body: some View {
         Group {
-            if let record { RecentCaptureView(record: record, close: close) }
+            if let record { RecentCaptureView(record: record, close: close, browse: browse) }
             else {
                 VStack(spacing: 12) {
                     if failed {
@@ -2839,9 +2714,7 @@ private struct RecentCaptureLoader: View {
                         Text("Preview unavailable").font(.headline)
                         Text("Try loading it again, or review your saved capture in Photos.").font(.caption)
                         Button("Try again") { failed = false; attempt += 1 }.frame(minHeight: 44)
-                        Button("Open Photos") {
-                            if let url = URL(string: "photos-redirect://") { openURL(url) }
-                        }.frame(minHeight: 44)
+                        Button("Browse photos", action: browse).frame(minHeight: 44)
                     }
                     else { ProgressView("Loading preview…") }
                     Button("Close", action: close).frame(minHeight: 44)
@@ -2863,14 +2736,15 @@ private struct RecentCaptureLoader: View {
 private struct RecentCaptureView: View {
     let record: CaptureStore.Record
     let close: () -> Void
-    @Environment(\.openURL) private var openURL
+    let browse: () -> Void
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var selection = 0
     @State private var comparing = true
     @State private var comparisonFirst = 0
     @State private var comparisonSecond: Int
 
-    init(record: CaptureStore.Record, close: @escaping () -> Void) {
+    init(record: CaptureStore.Record, close: @escaping () -> Void, browse: @escaping () -> Void) {
+        self.browse = browse
         self.record = record
         self.close = close
         _comparisonSecond = State(initialValue: RecentComparison.secondIndex(labels: record.photos.map(\.label)))
@@ -2905,7 +2779,7 @@ private struct RecentCaptureView: View {
                     Image(systemName: "video.fill").font(.largeTitle).frame(maxWidth: .infinity, minHeight: 80)
                     Text("Video preview unavailable").font(.caption)
                 }
-                Label("Saved in Photos", systemImage: "checkmark.circle").font(.caption)
+                Label("Video saved to Photos", systemImage: "checkmark.circle").font(.caption)
                 Text("Open your Photos library to play the video.").font(.caption).foregroundStyle(.secondary)
             } else if record.photos.indices.contains(selection) {
                 if comparing && record.photos.count >= 2 {
@@ -2955,11 +2829,9 @@ private struct RecentCaptureView: View {
                         }
                     }.pickerStyle(.menu).frame(minHeight: 44)
                 }
-                Text("Pinch or double-tap to inspect. Preview is reduced to protect memory.").font(.caption)
+                Text("Pinch or double-tap to zoom. See the full-resolution image in Photos.").font(.caption)
             } else { Text("This preview is unavailable. Open Photos to review the saved capture.").font(.caption) }
-            Button("Open Photos") {
-                if let url = URL(string: "photos-redirect://") { openURL(url) }
-            }.frame(minHeight: 44).buttonStyle(.bordered)
+            Button("Browse photos", action: browse).frame(minHeight: 44).buttonStyle(.bordered)
         }.padding(12)
     }
 
@@ -2985,76 +2857,7 @@ enum RecentComparison {
     }
 }
 
-private struct DeviceDiagnosticsView: View {
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var memory: UInt64?
-    @Binding var peak: UInt64
-    @Binding var baseline: UInt64?
-    @State private var thermal = "Normal"
-    @State private var battery: Float = -1
-    @Binding var batteryBaseline: Float?
-    @State private var previouslyMonitoring = false
-    @State private var report: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Local device check").font(.subheadline.weight(.semibold))
-            Text("Recent camera events stay on this iPhone. No photos, location or audio are included. Share the report after a freeze or after reopening following a crash.")
-                .foregroundStyle(.secondary)
-            if let report {
-                ShareLink(item: report) { Label("Share diagnostic report", systemImage: "square.and.arrow.up") }
-                    .frame(minHeight: 44)
-            }
-            Button("Refresh report") { Task { report = await CameraDiagnostics.shared.report() } }
-                .frame(minHeight: 44)
-            Button("Clear diagnostic history") {
-                Task { await CameraDiagnostics.shared.clear(); report = await CameraDiagnostics.shared.report() }
-            }.frame(minHeight: 44)
-            Text("Thermal state: \(thermal)")
-            if let memory {
-                Text("App memory: \(memory / 1_048_576) MB · highest sampled \(peak / 1_048_576) MB")
-                if let baseline { Text("Change since first check: \(Int64(memory / 1_048_576) - Int64(baseline / 1_048_576)) MB") }
-            } else { Text("App memory unavailable") }
-            if battery >= 0 {
-                Text("Battery: \(Int((battery * 100).rounded()))%")
-                if let batteryBaseline { Text("Battery change: \(Int(((battery - batteryBaseline) * 100).rounded())) percentage points") }
-            }
-            Text("Open before and after repeated captures to compare this session. Samples only while this panel is active; capture-time peaks can be missed. Battery readings are coarse and can rise while charging. These readings do not prove a memory leak.")
-                .foregroundStyle(.secondary)
-        }
-        .font(.caption).monospacedDigit()
-        .onAppear {
-            previouslyMonitoring = UIDevice.current.isBatteryMonitoringEnabled
-            UIDevice.current.isBatteryMonitoringEnabled = true
-        }
-        .onDisappear { UIDevice.current.isBatteryMonitoringEnabled = previouslyMonitoring }
-        .task { report = await CameraDiagnostics.shared.report() }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else {
-                UIDevice.current.isBatteryMonitoringEnabled = previouslyMonitoring
-                return
-            }
-            UIDevice.current.isBatteryMonitoringEnabled = true
-            while !Task.isCancelled {
-                memory = CameraDiagnostics.memoryBytes()
-                if let memory { peak = max(peak, memory); if baseline == nil { baseline = memory } }
-                battery = UIDevice.current.batteryLevel
-                if batteryBaseline == nil && battery >= 0 { batteryBaseline = battery }
-                switch ProcessInfo.processInfo.thermalState {
-                case .nominal: thermal = "Normal"
-                case .fair: thermal = "Warm"
-                case .serious: thermal = "Hot"
-                case .critical: thermal = "Critical"
-                @unknown default: thermal = "Unknown"
-                }
-                do { try await Task.sleep(nanoseconds: 2_000_000_000) } catch { return }
-            }
-        }
-    }
-
-}
-
-private struct ZoomableCapture: UIViewRepresentable {
+struct ZoomableCapture: UIViewRepresentable {
     let data: Data
     var maxSize: Int = 3000
     var label = "Saved photo"

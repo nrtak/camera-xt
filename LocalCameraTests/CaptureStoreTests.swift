@@ -1906,6 +1906,103 @@ final class CaptureStoreTests: XCTestCase {
         catch { }
         XCTAssertEqual(try Data(contentsOf: file), invalid)
     }
+    func testReleasePrivacyManifestAndPromptsArePackaged() throws {
+        let url = try XCTUnwrap(Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
+        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil)
+        let manifest = try XCTUnwrap(plist as? [String: Any])
+        let entries = try XCTUnwrap(manifest["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        for (category, reason) in [("SystemBootTime", "35F9.1"), ("DiskSpace", "E174.1"), ("UserDefaults", "CA92.1")] {
+            let entry = try XCTUnwrap(entries.first { $0["NSPrivacyAccessedAPIType"] as? String == "NSPrivacyAccessedAPICategory" + category })
+            let reasons = try XCTUnwrap(entry["NSPrivacyAccessedAPITypeReasons"] as? [String])
+            XCTAssertTrue(reasons.contains(reason))
+        }
+        for key in ["NSCameraUsageDescription", "NSPhotoLibraryAddUsageDescription"] {
+            let description = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: key) as? String)
+            XCTAssertTrue(description.localizedCaseInsensitiveContains("photo"))
+            XCTAssertTrue(description.localizedCaseInsensitiveContains("video"))
+        }
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription"))
+    }
+
+    func testOfflinePolicyIncludesPublicContactAndLocalControls() throws {
+        for address in [PixdaSupport.feedback, PixdaSupport.policy] {
+            let url = try XCTUnwrap(URL(string: address))
+            XCTAssertEqual(url.scheme, "https")
+            XCTAssertEqual(url.host, "irvineapps.wordpress.com")
+        }
+        let policy = PixdaSupport.sections.map { $0.body }.joined(separator: " ")
+        XCTAssertTrue(policy.contains(PixdaSupport.email))
+        XCTAssertTrue(policy.contains("Clear recent capture"))
+        XCTAssertTrue(policy.contains("unsaved"))
+    }
+
+    func testClearRecentProtectsPendingVideoAndReceiptAcrossRelaunch() async throws {
+        let store = CaptureStore(root: root)
+        var pair = photo()
+        pair.companions = [photo("Ultra Wide", bytes: [4, 5])]
+        try await store.stage(pair)
+        _ = try await store.finish(thumbnail: Data([6]))
+        let movie = root.appendingPathComponent("test.mov")
+        let data = Data([7, 8, 9])
+        try data.write(to: movie)
+        _ = try await store.stageVideo(movie)
+        try await store.beginSave()
+        try await store.clearRecent()
+        let relaunched = CaptureStore(root: root)
+        let pending = try await relaunched.load("pending.plist")
+        let recent = try await relaunched.load("recent.plist")
+        let copy = try await relaunched.videoURL()
+        XCTAssertTrue(pending?.saveAttempted == true)
+        XCTAssertFalse(pending?.saved ?? true)
+        XCTAssertEqual(try Data(contentsOf: copy), data)
+        XCTAssertNil(recent)
+        let files = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertFalse(files.contains { $0.hasSuffix(".photo") })
+    }
+
+    func testClearRecentRefusesToGuessWhenRecoveryIsUnreadable() async throws {
+        let store = CaptureStore(root: root)
+        try await store.stage(photo())
+        _ = try await store.finish(thumbnail: Data([6]))
+        let journal = root.appendingPathComponent("pending.plist")
+        let damaged = Data("incomplete".utf8)
+        try damaged.write(to: journal)
+        do {
+            try await store.clearRecent()
+            XCTFail("A failed cleanup must not report success")
+        } catch {
+            XCTAssertEqual(try Data(contentsOf: journal), damaged)
+            let recent = try await store.load("recent.plist")
+            XCTAssertEqual(recent?.photos.first?.data, Data([1, 2, 3]))
+        }
+    }
+
+    @MainActor func testBrowsingBlocksCaptureAndRecentRemovalUntilDismissed() async throws {
+        let store = CaptureStore(root: root)
+        try await store.stage(photo())
+        _ = try await store.finish(thumbnail: nil)
+        let model = CameraViewModel(store: store)
+        for _ in 0..<200 {
+            if !model.restoring { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(model.lastSavedPhotoCount, 1)
+        model.setBrowsingPhotos(true)
+        XCTAssertFalse(model.canConfigure)
+        XCTAssertFalse(model.canShutter)
+        let clearedDuringReview = await model.clearRecent()
+        XCTAssertFalse(clearedDuringReview)
+        XCTAssertNotNil(model.recent)
+        model.setBrowsingPhotos(false)
+        let cleared = await model.clearRecent()
+        XCTAssertTrue(cleared)
+        XCTAssertNil(model.recent)
+        XCTAssertNil(model.lastSavedThumbnail)
+        XCTAssertEqual(model.lastSavedPhotoCount, 0)
+        let recent = try await store.load("recent.plist")
+        XCTAssertNil(recent)
+    }
+
     func testClearingRecentKeepsUnsavedCapture() async throws {
         let store = CaptureStore(root: root)
         try await store.stage(photo())
