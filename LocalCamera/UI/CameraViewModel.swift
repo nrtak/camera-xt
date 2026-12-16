@@ -90,6 +90,7 @@ struct SavedCameraSetup: Codable, Equatable {
     var longExposureStyle: String? = nil
     var longExposureSeconds: Double? = nil
     var photoAspect: String? = nil
+    var exposureBeforeAction: CameraControls? = nil
 }
 
 @MainActor
@@ -162,6 +163,24 @@ enum CameraArrangement: String, CaseIterable {
 }
 
 enum QuickCaptureTool: Equatable { case action, night, dual, depth, eye, burst, automatic }
+extension CameraSnapshot {
+    // A quick tool can change lenses, but only the camera flip control changes sides.
+    func fallbackLens(for tool: QuickCaptureTool) -> CameraLens? {
+        guard let current = lenses.first(where: { $0.id == selectedID }) else { return nil }
+        let target: String
+        switch tool {
+        case .depth where !depthAvailable:
+            target = current.isFront ? "Front Depth" : "Depth"
+        case .action where !customExposureAvailable,
+             .eye where !eyeFocusAvailable:
+            guard !current.isFront else { return nil }
+            target = "Wide"
+        default: return nil
+        }
+        return lenses.first { $0.isFront == current.isFront && $0.name == target && $0.id != current.id }
+    }
+}
+
 enum CaptureActivity: String { case preparing = "Preparing", taking = "Taking photos", processing = "Processing", saving = "Saving" }
 
 enum SceneAdvice {
@@ -241,11 +260,11 @@ final class CameraViewModel: ObservableObject {
             dual: camera.dualEnabled, dualMode: camera.dualMode.rawValue, style: captureStyle,
             controls: controls, bias: exposureBias, dualBrightness: dualBrightness, zooms: camera.zooms,
             timer: timerSeconds, burst: burstEnabled, videoWidth: videoWidth, videoFPS: videoFPS,
-            depth: camera.depthEnabled, eye: camera.eyeFocusEnabled,
+            depth: depthActive, eye: camera.eyeFocusEnabled,
             analysis: camera.analysisMode, exposurePointOnly: exposurePointOnly,
             panorama: panoramaSelected, panoramaMethod: panoramaMethod.rawValue, panoramaDirection: panoramaDirection.rawValue,
             longExposureStyle: longExposureStyle.rawValue, longExposureSeconds: LongExposureLimits.duration(longExposureSeconds),
-            photoAspect: photoAspect.rawValue)
+            photoAspect: photoAspect.rawValue, exposureBeforeAction: exposureBeforeAction)
         guard setup != lastObservedSetup else { return }
         let encoder = JSONEncoder(); encoder.outputFormatting = .sortedKeys
         if let data = try? encoder.encode(setup), data != lastSavedSetup {
@@ -277,7 +296,7 @@ final class CameraViewModel: ObservableObject {
             }
         }
         launchSetup = nil
-        photoAspect = saved.depth ? .full : PhotoAspectRatio(rawValue: saved.photoAspect ?? "") ?? .full
+        photoAspect = PhotoAspectRatio(rawValue: saved.photoAspect ?? "") ?? .full
         controls = saved.controls; exposureBias = saved.bias
         exposurePointOnly = saved.exposurePointOnly
         panoramaSelected = !saved.video && (saved.panorama ?? (saved.style == "Panorama"))
@@ -287,6 +306,7 @@ final class CameraViewModel: ObservableObject {
         longExposureSeconds = LongExposureLimits.duration(saved.longExposureSeconds ?? 30)
         let styles = camera.dualEnabled ? ["Night"] : ["Night", "Action", "Long Exposure"]
         captureStyle = mode == .photo && !panoramaSelected && styles.contains(saved.style) ? saved.style : "Auto"
+        exposureBeforeAction = captureStyle == "Action" ? saved.exposureBeforeAction : nil
         timerSeconds = mode == .photo && [3, 10].contains(saved.timer) ? saved.timer : 0
         burstEnabled = mode == .photo && !panoramaSelected && !camera.dualEnabled &&
             (captureStyle == "Action" || (captureStyle == "Auto" && saved.burst))
@@ -295,8 +315,11 @@ final class CameraViewModel: ObservableObject {
             controlsNeedApply = true
             controlsRequireFullApply = true
         } else {
-            applyControls(preserveStyle: true)
-            engine.setDepthEnabled(saved.depth && !panoramaSelected && mode == .photo)
+            applyControls()
+            // Older saved setups can contain both depth and an incompatible style.
+            let restoreDepth = saved.depth && supportsDepthCapture && camera.depthAvailable
+            if restoreDepth { photoAspect = .full }
+            engine.setDepthEnabled(restoreDepth)
             if saved.eye && !panoramaSelected && mode == .photo { engine.setEyeFocus(true) }
             else { engine.setAnalysis(saved.analysis) }
         }
@@ -400,12 +423,17 @@ final class CameraViewModel: ObservableObject {
     @Published private(set) var mode: CaptureMode = .photo
     @Published private(set) var photoAspect: PhotoAspectRatio = .full
     private var captureAspect: PhotoAspectRatio = .full
+    private var supportsDepthCapture: Bool {
+        mode == .photo && !panoramaSelected && !camera.dualEnabled && captureStyle == "Auto" && !burstEnabled
+    }
+    var depthActive: Bool { supportsDepthCapture && camera.depthEnabled }
+
     var effectivePhotoAspect: PhotoAspectRatio {
-        mode == .photo && !panoramaSelected && !camera.depthEnabled ? photoAspect : .full
+        mode == .photo && !panoramaSelected && !depthActive ? photoAspect : .full
     }
     func selectPhotoAspect(_ aspect: PhotoAspectRatio) {
         guard canConfigure, mode == .photo, !panoramaSelected,
-              !camera.depthEnabled || aspect == .full else { return }
+              !depthActive || aspect == .full else { return }
         photoAspect = aspect
     }
     @Published private(set) var preparingMode: CaptureMode?
@@ -423,6 +451,11 @@ final class CameraViewModel: ObservableObject {
     var controlBinding: Binding<CameraControls> {
         Binding(get: { self.controls }, set: { value in
             guard self.canConfigure else { return }
+            if self.captureStyle == "Action" && CameraControlChanges(from: self.controls, to: value).exposure {
+                // A deliberate exposure edit supersedes the preset's shutter and ISO.
+                self.exposureBeforeAction = value
+                self.modeAdvice = "Action · 3 shots with your exposure settings."
+            }
             self.controls = value
             self.scheduleControls()
         })
@@ -443,6 +476,8 @@ final class CameraViewModel: ObservableObject {
     @Published var selectedBurstIndex = 0
     @Published private(set) var recommendedBurstIndex = 0
     var hasPendingCapture: Bool { recoveryActionRunning || panoramaRecovery != nil || restoring || recoveryReadFailed || pendingPhoto != nil || pendingVideo != nil || !burstPhotos.isEmpty }
+    // The session suppresses flash for bursts and stacked frames without
+    // discarding the user's choice for the next ordinary photo.
     var canUseFlash: Bool {
         mode == .photo && !panoramaSelected && !camera.dualEnabled && camera.flashAvailable &&
             !burstEnabled && captureStyle == "Auto"
@@ -604,7 +639,7 @@ final class CameraViewModel: ObservableObject {
         guard !busy, !configuring, !hasPendingCapture, mode == .photo, enabled != camera.dualEnabled else { return }
         if enabled && (captureStyle == "Long Exposure" || captureStyle == "Action") {
             let previousStyle = captureStyle
-            resetTemporarySettings()
+            clearPhotoStyle()
             message = "\(previousStyle) is available in Single only. Switched to Dual Photo."
         }
         if enabled && burstEnabled { burstEnabled = false; clearModeAdvice() }
@@ -623,7 +658,13 @@ final class CameraViewModel: ObservableObject {
             return
         }
         if !exposurePointOnly { controls.automaticFocus = true; controls.facePriority = false }
-        else { controls.automaticExposure = true }
+        else {
+            controls.automaticExposure = true
+            if captureStyle == "Action" {
+                exposureBeforeAction = controls
+                modeAdvice = "Action · 3 shots with automatic exposure."
+            }
+        }
         engine.focus(at: point, locked: locked, exposureOnly: exposurePointOnly)
     }
 
@@ -660,10 +701,11 @@ final class CameraViewModel: ObservableObject {
     func flushPendingControls(completion: ((Bool) -> Void)? = nil) {
         guard controlsNeedApply else { completion?(true); return }
         controlsTask?.cancel(); controlsTask = nil
-        applyControls(preserveStyle: true, completion: completion)
+        applyControls(completion: completion)
     }
 
-    func applyControls(preserveStyle: Bool = false, completion: ((Bool) -> Void)? = nil) {
+    // Scheduled edits, shutter flushes and camera retries must keep the same shot style.
+    func applyControls(completion: ((Bool) -> Void)? = nil) {
         guard !busy, !configuring, !hasPendingCapture else { completion?(false); return }
         guard !camera.dualEnabled else {
             // Reset or restored Single settings must reach the device when leaving Dual.
@@ -672,7 +714,6 @@ final class CameraViewModel: ObservableObject {
             completion?(false)
             return
         }
-        if !preserveStyle && captureStyle != "Long Exposure" { captureStyle = "Auto" }
         let revision = controlsRevision
         guard controlUpdateWaiters.begin(revision: revision, completion: completion) else { return }
         if !controlsNeedApply { controlsRequireFullApply = true }
@@ -716,7 +757,7 @@ final class CameraViewModel: ObservableObject {
             controls = adjusted
             exposureBias = 0
             if camera.eyeFocusEnabled { engine.setEyeFocus(false) }
-            applyControls(preserveStyle: true)
+            applyControls()
         }
         let center = CGPoint(x: 0.5, y: 0.5)
         let targets: [Int?] = camera.dualEnabled ? [0, 1] : [nil]
@@ -746,39 +787,56 @@ final class CameraViewModel: ObservableObject {
         }
         applyControls()
     }
-    func actionPreset() {
-        guard !panoramaSelected, mode == .photo, camera.customExposureAvailable, !camera.dualEnabled, !busy, !configuring, !hasPendingCapture else { return }
+    private var exposureBeforeAction: CameraControls?
+
+    // End a preset without performing a full camera reset. Action owns the fast
+    // shutter and ISO, but focus, white balance, timer and metering are independent.
+    private func clearPhotoStyle() {
+        let wasAction = captureStyle == "Action"
+        burstEnabled = false
+        captureStyle = "Auto"
+        clearModeAdvice()
+        if wasAction {
+            let original = exposureBeforeAction ?? CameraControls()
+            controls.automaticExposure = original.automaticExposure
+            controls.shutterSeconds = original.shutterSeconds
+            controls.iso = original.iso
+            applyControls()
+        }
+        exposureBeforeAction = nil
+    }
+
+    private func actionPreset() {
+        guard !panoramaSelected, mode == .photo, camera.customExposureAvailable, !camera.dualEnabled, canConfigure else { return }
+        if captureStyle != "Action" { exposureBeforeAction = controls }
+        engine.setDepthEnabled(false)
         controls.iso = min(camera.maxISO, max(camera.minISO, camera.currentISO * Float(camera.currentShutter * 500)))
         controls.shutterSeconds = 1.0 / 500
         controls.automaticExposure = false
-        controls.automaticFocus = true
-        controls.facePriority = true
-        controls.flash = .off
         burstEnabled = true
-        timerSeconds = 0
         applyControls()
         captureStyle = "Action"
         modeAdvice = "Action · 3 shots at 1/500 s. Dim light may look noisy or dark."
     }
 
-    func nightPreset() { setNightEnabled(true) }
-
     func setNightEnabled(_ enabled: Bool) {
         guard !panoramaSelected else { modeAdvice = "Night is available in Photo mode."; return }
         guard canConfigure, mode == .photo else { return }
-        timerSeconds = 0
-        burstEnabled = false
-        if !camera.dualEnabled {
-            controls = CameraControls()
-            exposureBias = 0
-            applyControls(preserveStyle: true)
+        if !enabled {
+            if captureStyle == "Night" { clearPhotoStyle() }
+            return
+        }
+        clearPhotoStyle()
+        if camera.dualEnabled {
+            setDualMode(.detail)
+        } else {
             engine.setDepthEnabled(false)
             engine.setAnalysis("Off")
             setEyeFocus(false)
+            applyControls()
         }
-        if enabled && camera.dualEnabled { setDualMode(.detail) }
-        captureStyle = enabled ? "Night" : "Auto"
-        modeAdvice = enabled ? "Night · Beta. Hold still. Matching frames are combined; a reference original is retained." : nil
+        captureStyle = "Night"
+        modeAdvice = "Night · Beta. Hold still. Matching frames are combined. A reference original is retained."
     }
 
     var canConfigure: Bool { !busy && !configuring && !hasPendingCapture && !camera.recording }
@@ -806,29 +864,22 @@ final class CameraViewModel: ObservableObject {
             engine.setDualEnabled(false, revision: beginConfiguration())
             return
         }
-        var requiredLens: CameraLens?
-        if tool == .depth && !camera.depthAvailable {
-            requiredLens = camera.lenses.first { $0.name == "Depth" } ?? camera.lenses.first { $0.name == "Front Depth" }
-        } else if tool == .action && !camera.customExposureAvailable || tool == .eye && !camera.eyeFocusAvailable {
-            requiredLens = camera.lenses.first { !$0.isFront && $0.name == "Wide" }
-        }
-        if let lens = requiredLens, lens.id != camera.selectedID {
+        if let lens = camera.fallbackLens(for: tool) {
             engine.select(lens.id, revision: beginConfiguration())
             return
         }
         pendingTool = nil
-        if tool != .eye && tool != .depth { resetTemporarySettings() }
-        else if tool == .depth && captureStyle != "Auto" { resetTemporarySettings() }
         switch tool {
         case .action:
             if camera.customExposureAvailable { actionPreset() }
             else { message = "Action needs a camera with manual exposure support." }
-        case .night: nightPreset()
+        case .night: setNightEnabled(true)
         case .dual:
             if camera.dualAvailable { setDualEnabled(true) }
             else { message = "Dual Shot is unavailable on this device." }
         case .depth:
             if camera.depthAvailable {
+                clearPhotoStyle()
                 // Keep depth's auxiliary image and the saved photo in identical geometry.
                 photoAspect = .full
                 engine.setDepthEnabled(true); message = "Depth capture ready"
@@ -837,8 +888,14 @@ final class CameraViewModel: ObservableObject {
         case .eye:
             if camera.eyeFocusAvailable { setEyeFocus(true); message = "Eye focus ready" }
             else { message = "Eye focus is unavailable with this camera." }
-        case .burst: burstEnabled = true; modeAdvice = "Three photos, then choose your favorite."
-        case .automatic: message = "Ready to aim and shoot"
+        case .burst:
+            clearPhotoStyle()
+            engine.setDepthEnabled(false)
+            burstEnabled = true
+            modeAdvice = "Three photos, then choose your favorite."
+        case .automatic:
+            clearPhotoStyle()
+            message = "Ready to aim and shoot"
         }
     }
 
@@ -847,6 +904,7 @@ final class CameraViewModel: ObservableObject {
         clearModeAdvice()
         panoramaSelected = false
         timerSeconds = 0
+        exposureBeforeAction = nil
         burstEnabled = false
         captureStyle = "Auto"
         // Framing is a persistent composition choice, rather than a temporary style.
@@ -915,7 +973,7 @@ final class CameraViewModel: ObservableObject {
                 self.restoreSetupIfReady()
                 if self.active && !self.camera.dualEnabled && self.controlsNeedApply &&
                     self.controlsTask == nil && self.canConfigure {
-                    self.applyControls(preserveStyle: true)
+                    self.applyControls()
                 }
             }
         }
@@ -976,7 +1034,7 @@ final class CameraViewModel: ObservableObject {
             UIAccessibility.post(notification: .announcement, argument: snapshot.audioRecording ? "Recording started" : "Recording started without sound")
         }
         if leavingDual && controlsNeedApply && !snapshot.videoMode && canConfigure && modeAfterDual == nil {
-            applyControls(preserveStyle: true)
+            applyControls()
         }
         if let failure = snapshot.message, modeAfterDual != nil {
             modeAfterDual = nil
@@ -1010,7 +1068,7 @@ final class CameraViewModel: ObservableObject {
         guard !busy, !configuring, !hasPendingCapture else { return }
         if enabled {
             controls.automaticFocus = true
-            applyControls(preserveStyle: true)
+            applyControls()
         }
         engine.setEyeFocus(enabled)
     }
@@ -1047,7 +1105,7 @@ final class CameraViewModel: ObservableObject {
         let processingFrames = captureActivity == .processing && (nightWork != nil || (burstEnabled && busy))
         if active && permission == .authorized && !editingPhoto && !reviewingBurst && !processingFrames {
             engine.start()
-            if !camera.dualEnabled && controlsNeedApply && canConfigure { applyControls(preserveStyle: true) }
+            if !camera.dualEnabled && controlsNeedApply && canConfigure { applyControls() }
         } else { engine.stop() }
     }
 
@@ -1418,10 +1476,10 @@ final class CameraViewModel: ObservableObject {
     }
     func enableLongExposure() {
         guard canConfigure, mode == .photo, !camera.dualEnabled, !panoramaSelected else { return }
-        burstEnabled = false
-        controls.flash = .off
+        clearPhotoStyle()
+        engine.setDepthEnabled(false)
         engine.setAnalysis("Off"); engine.setEyeFocus(false)
-        applyControls(preserveStyle: true)
+        applyControls()
         captureStyle = "Long Exposure"
         modeAdvice = "Use a tripod. Set focus and exposure before starting."
     }

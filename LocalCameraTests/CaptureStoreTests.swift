@@ -987,6 +987,133 @@ final class CaptureStoreTests: XCTestCase {
         model.setActive(false)
     }
 
+    func testQuickToolsOnlyChangeLensesOnTheCurrentSide() {
+        let wide = CameraLens(id: "wide", name: "Wide", isFront: false)
+        let ultra = CameraLens(id: "ultra", name: "Ultra Wide", isFront: false)
+        let front = CameraLens(id: "front", name: "Front", isFront: true)
+        let rearDepth = CameraLens(id: "rearDepth", name: "Depth", isFront: false)
+        let selfieDepth = CameraLens(id: "selfieDepth", name: "Front Depth", isFront: true)
+        var camera = CameraSnapshot()
+        camera.lenses = [wide, ultra, front, selfieDepth]
+        XCTAssertNil(camera.fallbackLens(for: .depth))
+        camera.selectedID = ultra.id
+        XCTAssertNil(camera.fallbackLens(for: .depth), "Front-only Depth must not flip the camera")
+        XCTAssertEqual(camera.fallbackLens(for: .action), wide)
+        camera.lenses.insert(rearDepth, at: 0)
+        XCTAssertEqual(camera.fallbackLens(for: .depth), rearDepth)
+        camera.selectedID = front.id
+        XCTAssertNil(camera.fallbackLens(for: .action))
+        XCTAssertNil(camera.fallbackLens(for: .eye))
+        XCTAssertEqual(camera.fallbackLens(for: .depth), selfieDepth)
+        camera.selectedID = selfieDepth.id
+        XCTAssertNil(camera.fallbackLens(for: .depth), "Do not retry the same unsupported lens")
+        camera.selectedID = wide.id
+        camera.depthAvailable = true
+        XCTAssertNil(camera.fallbackLens(for: .depth))
+    }
+
+    @MainActor
+    func testQuickStylesKeepTimerAndIndependentAdjustments() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.canConfigure)
+        model.timerSeconds = 10
+        model.exposureBias = 1
+        model.exposurePointOnly = true
+        model.controls.automaticFocus = false
+        model.controls.lensPosition = 0.7
+        model.controls.automaticWhiteBalance = false
+        model.controls.temperature = 4700
+        model.controls.flash = .auto
+        let adjustments = model.controls
+        model.activate(.burst)
+        XCTAssertTrue(model.burstEnabled)
+        XCTAssertEqual(model.timerSeconds, 10)
+        model.activate(.automatic)
+        XCTAssertFalse(model.burstEnabled)
+        XCTAssertEqual(model.timerSeconds, 10)
+        model.activate(.night)
+        XCTAssertEqual(model.captureStyle, "Night")
+        XCTAssertEqual(model.timerSeconds, 10)
+        model.setNightEnabled(false)
+        model.enableLongExposure()
+        model.activate(.automatic)
+        XCTAssertEqual(model.timerSeconds, 10)
+        XCTAssertEqual(model.controls, adjustments)
+        XCTAssertEqual(model.exposureBias, 1)
+        XCTAssertTrue(model.exposurePointOnly)
+        model.resetControls()
+        XCTAssertEqual(model.timerSeconds, 0)
+        XCTAssertEqual(model.controls, CameraControls())
+    }
+
+    @MainActor
+    func testNightAndActionKeepTheirStyleOnScheduledAndImmediateUpdates() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        var camera = CameraSnapshot()
+        camera.customExposureAvailable = true
+        model.engine.onChange?(camera)
+        for _ in 0..<200 where !model.camera.customExposureAvailable { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.camera.customExposureAvailable)
+        model.timerSeconds = 3
+        model.controls.automaticExposure = false
+        model.controls.iso = 320
+        model.controls.shutterSeconds = 0.02
+        model.activate(.night)
+        model.controlBinding.automaticWhiteBalance.wrappedValue = false
+        model.applyControls()
+        XCTAssertEqual(model.captureStyle, "Night")
+        model.controlBinding.temperature.wrappedValue = 4800
+        model.flushPendingControls()
+        XCTAssertEqual(model.captureStyle, "Night")
+        model.activate(.action)
+        XCTAssertEqual(model.controls.shutterSeconds, 1.0 / 500)
+        model.controlBinding.automaticFocus.wrappedValue = false
+        model.applyControls()
+        XCTAssertEqual(model.captureStyle, "Action")
+        model.controlBinding.lensPosition.wrappedValue = 0.6
+        model.flushPendingControls()
+        XCTAssertEqual(model.captureStyle, "Action")
+        XCTAssertTrue(model.burstEnabled)
+        XCTAssertEqual(model.timerSeconds, 3)
+        model.activate(.automatic)
+        XCTAssertFalse(model.burstEnabled)
+        XCTAssertFalse(model.controls.automaticExposure)
+        XCTAssertEqual(model.controls.iso, 320)
+        XCTAssertEqual(model.controls.shutterSeconds, 0.02)
+        XCTAssertFalse(model.controls.automaticFocus)
+        XCTAssertEqual(model.controls.lensPosition, 0.6)
+        XCTAssertEqual(model.controls.temperature, 4800)
+        XCTAssertEqual(model.timerSeconds, 3)
+        model.activate(.action)
+        model.controlBinding.shutterSeconds.wrappedValue = 0.01
+        model.activate(.automatic)
+        XCTAssertEqual(model.controls.shutterSeconds, 0.01)
+    }
+
+    @MainActor
+    func testLongExposureAndDepthCannotBothControlFraming() async throws {
+        let model = CameraViewModel(store: CaptureStore(root: root))
+        for _ in 0..<200 where model.restoring { try await Task.sleep(nanoseconds: 10_000_000) }
+        var camera = CameraSnapshot()
+        camera.depthAvailable = true
+        camera.depthEnabled = true
+        model.engine.onChange?(camera)
+        for _ in 0..<200 where !model.camera.depthEnabled { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertTrue(model.depthActive)
+        model.timerSeconds = 3
+        model.enableLongExposure()
+        XCTAssertFalse(model.depthActive, "A stale depth report must not lock the crop")
+        model.selectPhotoAspect(.wide)
+        XCTAssertEqual(model.effectivePhotoAspect, .wide)
+        model.activate(.depth)
+        XCTAssertEqual(model.captureStyle, "Auto")
+        XCTAssertFalse(model.burstEnabled)
+        XCTAssertEqual(model.effectivePhotoAspect, .full)
+        XCTAssertEqual(model.timerSeconds, 3)
+    }
+
     @MainActor
     func testControlEditsSurviveInterruptionAndPreserveLongExposure() async throws {
         let model = CameraViewModel()
@@ -1596,6 +1723,11 @@ final class CaptureStoreTests: XCTestCase {
         model.controls.automaticFocus = false
         model.setDualBrightness(-1, index: 0)
         model.setDualBrightness(0.5, index: 1)
+        XCTAssertEqual(model.dualBrightness, [-1, 0.5])
+        model.timerSeconds = 10
+        model.setNightEnabled(true)
+        model.setNightEnabled(false)
+        XCTAssertEqual(model.timerSeconds, 10)
         XCTAssertEqual(model.dualBrightness, [-1, 0.5])
         model.resetFocusAndMetering()
         XCTAssertEqual(model.dualBrightness, [0, 0])

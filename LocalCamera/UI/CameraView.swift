@@ -118,7 +118,7 @@ struct CameraView: View {
     }
     private var hasAdjustments: Bool {
         model.photoAspect != .full || model.panoramaSelected || model.captureStyle != "Auto" || model.timerSeconds > 0 || model.burstEnabled ||
-        model.camera.depthEnabled || model.camera.eyeFocusEnabled || model.exposurePointOnly ||
+        model.depthActive || model.camera.eyeFocusEnabled || model.exposurePointOnly ||
         model.camera.focusLocked || model.camera.analysisMode != "Off" || model.controls != CameraControls() ||
         abs(model.exposureBias) > 0.05 || model.dualBrightness.contains { abs($0) > 0.05 }
     }
@@ -699,6 +699,7 @@ struct CameraView: View {
                     if focusIsLocked(index) { Button("Unlock focus", systemImage: "lock.open") { model.unlockFocus(index) } }
                     Button(layoutActionTitle(index), systemImage: "arrow.up.left.and.arrow.down.right") { changePairedLayout(index) }
                 } label: { lensChip(title, index: index) }
+                    .buttonStyle(.plain).clipShape(Capsule())
                     .accessibilityLabel("\(dualLensName(index)) controls, \(title)")
                 Spacer(minLength: 0)
             }
@@ -937,8 +938,8 @@ struct CameraView: View {
     private var photoAspectPicker: some View {
         Picker("Photo aspect ratio", selection: Binding(get: { model.effectivePhotoAspect }, set: model.selectPhotoAspect)) {
             Text("\(originalAspectLabel) · Uncropped").tag(PhotoAspectRatio.full)
-            Text("Square · 1:1").tag(PhotoAspectRatio.square).disabled(model.camera.depthEnabled)
-            Text("16:9").tag(PhotoAspectRatio.wide).disabled(model.camera.depthEnabled)
+            Text("Square · 1:1").tag(PhotoAspectRatio.square).disabled(model.depthActive)
+            Text("16:9").tag(PhotoAspectRatio.wide).disabled(model.depthActive)
         }
     }
 
@@ -946,11 +947,11 @@ struct CameraView: View {
         if model.mode == .photo && !model.panoramaSelected {
             Menu {
                 photoAspectPicker
-                Text(model.camera.depthEnabled ? "Depth keeps the original camera frame." : "\(originalAspectLabel) keeps the whole camera frame. 1:1 and 16:9 crop the image.")
+                Text(model.depthActive ? "Depth keeps the original camera frame." : "\(originalAspectLabel) keeps the whole camera frame. 1:1 and 16:9 crop the image.")
             } label: {
                 Text(photoAspectLabel).font(.caption.weight(.semibold)).monospacedDigit()
                     .frame(minWidth: 52, minHeight: 44).background(overlayColor, in: Capsule())
-            }.accessibilityLabel("Photo aspect ratio")
+            }.buttonStyle(.plain).clipShape(Capsule()).accessibilityLabel("Photo aspect ratio")
                 .accessibilityValue(photoAspectLabel + (model.effectivePhotoAspect == .full ? ", uncropped" : ", cropped"))
                 .disabled(!model.canConfigure)
         } else if model.panoramaSelected && model.mode == .photo {
@@ -961,7 +962,7 @@ struct CameraView: View {
             } label: {
                 Text(model.panoramaMethod.rawValue).font(.caption.weight(.semibold))
                     .frame(minWidth: 60, minHeight: 44).background(overlayColor, in: Capsule())
-            }.accessibilityLabel("Panorama method")
+            }.buttonStyle(.plain).clipShape(Capsule()).accessibilityLabel("Panorama method")
                 .disabled(!model.canConfigure || model.panoramaRunning)
         }
     }
@@ -1320,9 +1321,10 @@ struct CameraView: View {
             } label: {
                 Text(zoomText(choice.value))
                     .font(.subheadline.weight(.semibold)).monospacedDigit()
-                    .frame(minWidth: 44, minHeight: 44)
+                    .frame(minWidth: 38, minHeight: 38)
                     .foregroundStyle(selected ? selection : .white)
-                    .background(selected ? selection.opacity(0.2) : .clear, in: Capsule()).contentShape(Capsule())
+                    .background(selected ? selection.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 19, style: .circular))
+                    .padding(3).contentShape(Rectangle())
             }.accessibilityLabel("\(zoomText(choice.value)) zoom")
                 .buttonStyle(hintStyle("\(zoomText(choice.value)) · select this perspective"))
                 .accessibilityHint(selected ? "Opens the fine zoom dial" : model.mode == .video ? "Zooms the current camera" : "Selects this photo perspective. Tap again for the fine zoom dial.")
@@ -1359,7 +1361,8 @@ struct CameraView: View {
                     .disabled(deckZoom.maximum <= deckZoom.minimum || !model.camera.running)
             }
         }.buttonStyle(.plain).disabled(!model.canConfigure)
-            .padding(.horizontal, 4).background(overlayColor, in: RoundedRectangle(cornerRadius: 22))
+            .background(overlayColor, in: RoundedRectangle(cornerRadius: 22, style: .circular))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .circular))
     }
 
     private var cameraNotice: some View {
@@ -1718,6 +1721,8 @@ struct CameraView: View {
             toolPage(toolPath.last ?? .captureSettings)
                 .id(toolPath.last)
         }
+        .tint(selection)
+        .buttonBorderShape(.capsule)
         .background(Color(white: toolPath.last == .preferences ? 0.035 : 0.085))
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
@@ -1738,13 +1743,11 @@ struct CameraView: View {
     }
 
     private var dualTargetPicker: some View {
-        Picker("Adjust camera", selection: Binding(get: { selectedDualIndex }, set: { index in
+        CameraSegments("Adjust camera", selection: Binding(get: { selectedDualIndex }, set: { index in
             if let large = largeDualIndex, large != index { swapCompanion(index) }
             else { selectedDualIndex = index }
-        })) {
-            Text(dualLensName(0)).tag(0)
-            Text(dualLensName(1)).tag(1)
-        }.pickerStyle(.segmented).padding(.vertical, 6)
+        }), values: [0, 1]) { dualLensName($0) }
+            .padding(.vertical, 6)
             .disabled(!model.canConfigure)
     }
 
@@ -1786,7 +1789,8 @@ struct CameraView: View {
     }
 
     private var supportsEyeFocusTools: Bool {
-        model.mode == .photo && !model.camera.dualEnabled && !model.panoramaSelected
+        model.mode == .photo && !model.camera.dualEnabled && !model.panoramaSelected &&
+            (model.camera.eyeFocusAvailable || model.camera.fallbackLens(for: .eye) != nil)
     }
 
     private var quickColumns: Int {
@@ -1796,7 +1800,7 @@ struct CameraView: View {
     private func quickItems(toolbar: [ToolbarItemChoice]) -> [CameraQuickItem] {
         CameraQuickItem.items(video: model.mode == .video, panorama: model.panoramaSelected,
             dual: model.camera.dualEnabled, depth: model.camera.depthAvailable ||
-                model.camera.lenses.contains { $0.name == "Depth" || $0.name == "Front Depth" },
+                model.camera.fallbackLens(for: .depth) != nil,
             whiteBalance: model.camera.whiteBalanceAvailable, flash: model.canUseFlash,
             toolbar: toolbar)
     }
@@ -1828,10 +1832,12 @@ struct CameraView: View {
                 .overlay(alignment: .bottomTrailing) {
                     if selected {
                         Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette)
-                            .foregroundStyle(.black, selection).font(.caption)
+                            .foregroundStyle(.black, selection).font(.system(size: 12))
                             .background(selection, in: Circle())
+                            .padding(6)
                     }
                 }
+                .clipShape(Circle())
             Text(item.rawValue).font(.footnote.weight(selected ? .semibold : .medium))
                 .foregroundStyle(selected ? selection : .white)
                 .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
@@ -1876,8 +1882,8 @@ struct CameraView: View {
         case .color:
             quickButton(item, selected: !model.controls.automaticWhiteBalance) { toolPath.append(.color) }
         case .depth:
-            quickButton(item, selected: model.camera.depthEnabled) {
-                if model.camera.depthEnabled { model.engine.setDepthEnabled(false) }
+            quickButton(item, selected: model.depthActive) {
+                if model.depthActive { model.engine.setDepthEnabled(false) }
                 else { useTool(.depth) }
             }.accessibilityHint("Uses a depth-capable camera and the original photo framing")
         case .longExposure:
@@ -1918,12 +1924,10 @@ struct CameraView: View {
             case .panorama:
                 CompactToolLayout {
                     Text(model.camera.dualEnabled ? "Two perspectives, one panorama session" : "Choose how to capture").font(.headline)
-                    Picker("Panorama method", selection: $model.panoramaMethod) {
-                        ForEach(PanoramaMethod.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented)
-                    Picker("Sweep direction", selection: $model.panoramaDirection) {
-                        ForEach(PanoramaDirection.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.segmented)
+                    CameraSegments("Panorama method", selection: $model.panoramaMethod,
+                                   values: PanoramaMethod.allCases) { $0.rawValue }
+                    CameraSegments("Sweep direction", selection: $model.panoramaDirection,
+                                   values: PanoramaDirection.allCases) { $0.rawValue }
                     Text(model.panoramaMethod.instructions)
                     Text("Beta: saves JPEG panoramas separately for each lens. Capture is limited to 36 photos (45 seconds for Sweep, 3 minutes for Stitch); stitching runs one lens at a time afterward. Up to 32 MP per result, depending on sweep and cropping. Not a 360° capture. Moving subjects, close objects and large turns may show seams.").font(.caption)
                     Text("Accepted shots stay on this iPhone until saved or discarded. In Dual, a failed view keeps a reference photo while the successful panorama is retained.").font(.caption)
@@ -1945,6 +1949,9 @@ struct CameraView: View {
                     if model.captureStyle == "Long Exposure" {
                         Button("Turn off long exposure") { useTool(.automatic) }.disabled(!model.canConfigure)
                     }
+                    if model.depthActive {
+                        Text("Long exposure turns off Depth.").font(.footnote)
+                    }
                     Button("Use long exposure") { model.enableLongExposure(); showsCaptureInfo = false }
                         .buttonStyle(.borderedProminent).foregroundStyle(.black)
                         .disabled(!model.canConfigure || model.camera.dualEnabled || model.mode != .photo || model.panoramaSelected)
@@ -1954,10 +1961,9 @@ struct CameraView: View {
             case .gallery: CameraDesignGallery()
             case .guides:
                 CompactToolLayout {
-                    Picker("Viewfinder guide", selection: Binding(get: { model.camera.analysisMode }, set: { model.engine.setAnalysis($0) })) {
-                        Text("Off").tag("Off"); Text("Peaking").tag("Peaking")
-                        Text("Highlights").tag("Highlights"); Text("Histogram").tag("Histogram")
-                    }.pickerStyle(.segmented).disabled(!model.canConfigure || model.camera.dualEnabled || model.mode == .video)
+                    CameraSegments("Viewfinder guide", selection: Binding(get: { model.camera.analysisMode },
+                        set: { model.engine.setAnalysis($0) }), values: ["Off", "Peaking", "Highlights", "Histogram"]) { $0 }
+                        .disabled(!model.canConfigure || model.camera.dualEnabled || model.mode == .video)
                     Text(model.camera.dualEnabled || model.mode == .video ? "Guides need single-camera Photo mode. Switch to Photo and turn off Dual Shot." : "Peaking marks strong edges; highlights mark near-white preview areas. These are approximate guides, not a guarantee of focus or clipping in the saved photo.").font(.footnote)
                     Text("Use one guide at a time. Guides turn off eye focus. If your iPhone gets too warm, both turn off. Guides stay out of saved photos.").font(.footnote)
                 }
@@ -2084,16 +2090,16 @@ struct CameraView: View {
                     Text("Hold still. Reference originals are saved too.").font(.footnote)
                     if showHelp { Text("Three sequential pairs, aligned separately per lens. Up to 12 MP per frame.").font(.footnote) }
                 } else {
-                Picker("Dual Shot capture", selection: Binding(get: { model.camera.dualMode }, set: { model.setDualMode($0) })) {
-                    ForEach(DualShotMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).disabled(!model.canConfigure)
+                CameraSegments("Dual Shot capture", selection: Binding(get: { model.camera.dualMode },
+                    set: { model.setDualMode($0) }), values: DualShotMode.allCases) { $0.rawValue }
+                    .disabled(!model.canConfigure)
                 Text(model.camera.dualMode == .fast ? "For moving subjects and quick moments." : "For still scenes. Hold still until both photos finish.")
                     .font(.footnote)
                 if showHelp { Text(model.camera.dualMode == .fast ? "Up to 12 MP per view." : "Photos are taken in sequence. Up to 48 MP where supported.").font(.footnote) }
                 Text(model.camera.resolution).font(.caption).monospacedDigit()
                 }
             } else {
-            featureButton("Automatic", icon: "camera", detail: "Everyday photos with automatic settings") { useTool(.automatic) }
+            featureButton("Automatic", icon: "camera", detail: "Standard single shot with your current camera adjustments") { useTool(.automatic) }
             featureButton("Action burst", icon: "figure.run", detail: "Fast shutter and 3 photos. Needs good light.") { useTool(.action) }
             featureButton("Night · Beta", icon: "moon", detail: "Align matching frames; preserve a reference original. Best for still scenes.") { useTool(.night) }
             featureButton("Best Shot", icon: "square.stack", detail: "Take 3 photos, then choose your favorite") { useTool(.burst) }
@@ -2104,9 +2110,9 @@ struct CameraView: View {
                     toolPath.append(.manualFocus)
                 }
             }
-            Picker("Tap adjusts", selection: $model.exposurePointOnly) {
-                Text("Focus").tag(false); Text("Brightness").tag(true)
-            }.pickerStyle(.segmented)
+            CameraSegments("Tap adjusts", selection: $model.exposurePointOnly, values: [false, true]) {
+                $0 ? "Brightness" : "Focus"
+            }
             if showHelp { Text("Focus and brightness use separate points. Hold to request a focus lock; the label confirms when the lens is locked, not whether your subject is sharp.").font(.footnote) }
             Button(model.camera.dualEnabled ? "Reset both cameras’ focus & metering" : "Reset focus & metering") {
                 model.resetFocusAndMetering()
@@ -2119,9 +2125,9 @@ struct CameraView: View {
             }
         case .timer:
             Text("Give yourself time to get in the photo.").foregroundStyle(.secondary)
-            Picker("Shutter delay", selection: $model.timerSeconds) {
-                Text("Off").tag(0); Text("3 sec").tag(3); Text("10 sec").tag(10)
-            }.pickerStyle(.segmented)
+            CameraSegments("Shutter delay", selection: $model.timerSeconds, values: [0, 3, 10]) {
+                $0 == 0 ? "Off" : "\($0) sec"
+            }
             Text("Tap the shutter again to cancel. The timer turns off after one shot or when you leave the app during the countdown.").font(.footnote)
             Button("Ready") { showsCaptureInfo = false }.buttonStyle(.borderedProminent).foregroundStyle(.black)
         case .video:
@@ -2369,6 +2375,62 @@ private enum CameraToolPage: String, Hashable {
     }
 }
 
+/// Both edges use the same center of curvature, including at larger text sizes.
+private struct CameraSegments<Value: Hashable>: View {
+    let title: String
+    @Binding var selection: Value
+    let values: [Value]
+    let label: (Value) -> String
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.isEnabled) private var enabled
+
+    init(_ title: String, selection: Binding<Value>, values: [Value], label: @escaping (Value) -> String) {
+        self.title = title
+        _selection = selection
+        self.values = values
+        self.label = label
+    }
+
+    var body: some View {
+        let inset: CGFloat = 3
+        let radius: CGFloat = 22
+        let track = RoundedRectangle(cornerRadius: radius + inset, style: .circular)
+        let segment = RoundedRectangle(cornerRadius: radius, style: .circular)
+        return ViewThatFits(in: .horizontal) {
+            if !textSize.isAccessibilitySize {
+                HStack(spacing: 0) { choices(shape: segment, singleLine: true) }
+            }
+            VStack(spacing: 0) { choices(shape: segment, singleLine: false) }
+        }
+        .padding(inset)
+        .background(Color(white: 0.18), in: track)
+        .clipShape(track)
+        .opacity(enabled ? 1 : 0.5)
+    }
+
+    private func choices(shape: RoundedRectangle, singleLine: Bool) -> some View {
+        ForEach(values, id: \.self) { value in
+            let selected = selection == value
+            Button {
+                if !selected { selection = value }
+            } label: {
+                Text(label(value))
+                    .font(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: singleLine, vertical: true)
+                    .padding(.horizontal, 5).padding(.vertical, 4)
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(selected ? Color.black : .white)
+                    .background(selected ? CameraAppearance.selection : Color.clear, in: shape)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(title + ", " + label(value))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+        }
+    }
+}
+
 /// One group per section. Individual settings remain plain rows.
 private struct CameraSettingsSection<Content: View>: View {
     let title: String
@@ -2415,9 +2477,8 @@ private struct PhotoRescueView: View {
                     .resizable().scaledToFit().frame(maxWidth: .infinity).frame(height: 240)
                     .accessibilityLabel(showsOriginal ? "Original photo" : "Adjusted preview")
                 Toggle("Show original", isOn: $showsOriginal)
-                Picker("Look", selection: $model.look) {
-                    ForEach(PhotoLook.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.pickerStyle(.segmented).disabled(model.busy)
+                CameraSegments("Look", selection: $model.look, values: PhotoLook.allCases) { $0.rawValue }
+                    .disabled(model.busy)
                     .onChange(of: model.look) { _, _ in Task { await model.apply() } }
                 HStack {
                     Text("Strength")
@@ -2515,10 +2576,9 @@ private struct ManualCameraControls: View {
     @ObservedObject var model: CameraViewModel
     let page: CameraToolPage
     private func autoManual(_ title: String, selection: Binding<Bool>) -> some View {
-        Picker(title + " control", selection: selection) {
-            Text("Auto").tag(true)
-            Text("Manual").tag(false)
-        }.pickerStyle(.segmented)
+        CameraSegments(title + " control", selection: selection, values: [true, false]) {
+            $0 ? "Auto" : "Manual"
+        }
     }
     private var shutters: [Double] {
         ShutterOptions.values(minimum: model.camera.minimumShutter, maximum: model.camera.maximumShutter,
