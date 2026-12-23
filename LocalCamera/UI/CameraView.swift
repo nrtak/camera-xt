@@ -7,6 +7,8 @@ import Darwin
 
 enum CameraAppearance {
     static let selection = Color(red: 0.51, green: 0.92, blue: 0.62)
+    static let controlIcon = Font.body.weight(.medium)
+    static let transition = Animation.easeInOut(duration: 0.2)
 }
 
 /// An exclusive hold explains a control without also firing its tap action.
@@ -64,25 +66,29 @@ struct CameraView: View {
     @AppStorage("camera.pin3") private var pin3 = "Shot styles"
     @AppStorage("camera.captureDetails") private var showCaptureDetails = false
     @AppStorage("pixda.dualTipDismissed") private var dualTipDismissed = false
+    @AppStorage("pixda.floatingTipDismissed") private var floatingTipDismissed = false
     @State private var showSupport = false
     @State private var showLibrary = false
     @State private var confirmDiscard = false
     @AppStorage("camera.showsGrid") private var showsGrid = true
+    @AppStorage("camera.horizon") private var showHorizon = false
+    @AppStorage("camera.dimControls") private var dimControls = true
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
+    @State private var controlsDimmed = false
+    @State private var lastInteraction = 0
+    @State private var lastSelectionTime = -Double.infinity
     @State private var toolPath: [CameraToolPage] = []
     @State private var showsCaptureInfo = false
     @State private var showsZoom = false
     @State private var zoomDismissTask: Task<Void, Never>?
-    @State private var lastZoomUpdate = Date.distantPast
-    @State private var pinchStart: Double?
-    @State private var pinchDeviceID: String?
+    @GestureState private var pinching = false
+    @State private var pinch = CameraPinch()
     @AppStorage("camera.dualLayout") private var dualLayout = 0
     @AppStorage("camera.dualCorner") private var dualCorner = 1
     @AppStorage("camera.dualPositionX") private var companionX = -1.0
     @AppStorage("camera.dualPositionY") private var companionY = -1.0
     @AppStorage("camera.dualScale") private var companionScale = 0.38
-    @GestureState private var companionDrag = CGSize.zero
-    @GestureState private var companionMagnification: CGFloat = 1
-    @GestureState private var companionResizeDelta: CGFloat = 0
     @State private var expandedCompanion = false
     @AppStorage("camera.showHelp") private var showHelp = false
     @State private var showsRecent = false
@@ -143,12 +149,38 @@ struct CameraView: View {
         return CGRect(x: frame.minX + 6, y: top, width: max(0, frame.width - 12), height: max(0, bottom - top))
     }
 
-    private func companionFrame(in area: CGRect, bounds: CGRect, translation: CGSize) -> CGRect {
+    private func companionPlacement(in bounds: CGRect) -> FloatingLensPlacement {
         let image = dualImageFrames[1 - (largeDualIndex ?? 0)]
         let aspect = PreviewGeometry.isValid(image) ? image.width / image.height : (bounds.height >= bounds.width ? 0.75 : 4.0 / 3.0)
-        return PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: CGFloat(companionScale) * companionMagnification + companionResizeDelta,
-                                               position: companionPosition, translation: translation)
+        return FloatingLensPlacement(area: companionArea(in: bounds), aspect: aspect,
+                                     scale: CGFloat(companionScale), position: companionPosition)
     }
+
+    private func pinCompanion(_ corner: Int) {
+        withAnimation(controlAnimation) {
+            dualCorner = corner
+            companionX = -1
+            companionY = -1
+        }
+        selectionFeedback()
+    }
+
+    private func savePlacement(_ placement: FloatingLensPlacement, after motion: FloatingLensPlacement.Motion) {
+        guard PreviewGeometry.isValid(placement.frame) else { return }
+        if showFloatingTip { floatingTipDismissed = true }
+        lastInteraction &+= 1
+        if placement.scale != CGFloat(companionScale) { companionScale = Double(placement.scale) }
+        if let corner = placement.snapCorner(after: motion) {
+            pinCompanion(corner)
+            return
+        }
+        let old = companionPosition
+        if abs(placement.position.x - old.x) > 0.000001 || abs(placement.position.y - old.y) > 0.000001 {
+            companionX = Double(placement.position.x)
+            companionY = Double(placement.position.y)
+        }
+    }
+
     private var headerHeight: CGFloat { controlsCollapsed ? 0 : measuredHeaderHeight }
     private var quickPanelVisible: Bool {
         showsCaptureInfo && toolPath.isEmpty && !showsRecent && !model.reviewingBurst && !textSize.isAccessibilitySize
@@ -158,15 +190,24 @@ struct CameraView: View {
     private var showsQuickToolbar: Bool {
         portraitDeck && quickPanelVisible && viewport.height > toolPanelHeight + headerHeight + 20
     }
+    private var keepControlsOpen: Bool { voiceOver || switchControl }
     private var chromeVisible: Bool { !panelOpen && !controlsCollapsed }
     private var canCollapseControls: Bool { !panelOpen && !(model.panoramaRunning && model.panoramaMethod == .stitch) }
     private var panoramaStatusVisible: Bool {
         model.mode == .photo && model.panoramaSelected && (!controlsCollapsed || model.panoramaRunning)
     }
+    private var visibleModeAdvice: String? {
+        model.mode == .photo && model.modeAdvice != dismissedModeAdvice ? model.modeAdvice : nil
+    }
+
+    private var visibleSceneAdvice: String? {
+        sceneHints && model.sceneAdvice != dismissedSceneAdvice ? model.sceneAdvice : nil
+    }
+
     private var visibleStatusMessage: String? {
-        let advice = model.mode == .photo && model.modeAdvice != dismissedModeAdvice ? model.modeAdvice : nil
-        guard let message = model.message ?? advice,
+        guard let message = model.message ?? visibleModeAdvice,
               message != dismissedStatus, !panoramaStatusVisible,
+              !showPairConfirmation,
               CameraChromePolicy.showsMessage(collapsed: controlsCollapsed, brief: CameraViewModel.isBriefStatus(message), busy: model.busy, pending: model.hasPendingCapture) else { return nil }
         return message
     }
@@ -201,7 +242,7 @@ struct CameraView: View {
             let inset = largeDualIndex != nil && largeDualIndex != index
             var size = CGSize(width: viewport.width, height: max(0, viewport.height - previewTopInset - previewBottomInset))
             let bounds = CGRect(origin: .zero, size: size)
-            let insetFrame = expandedCompanion ? .zero : companionFrame(in: companionArea(in: bounds), bounds: bounds, translation: companionDrag)
+            let insetFrame = expandedCompanion ? .zero : companionPlacement(in: bounds).frame
             if enlargedDualIndex == nil {
                 if landscape { size.width = (size.width - 4) / 2 }
                 else { size.height = (size.height - 4) / 2 }
@@ -222,7 +263,31 @@ struct CameraView: View {
             topInset: headerHeight + 8, bottomInset: captureControlsHeight + 8,
             height: showsZoom && !compactZoomPresentation ? dialHeight : 44, atTop: false)
     }
-    private var controlAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.2) }
+    private var controlAnimation: Animation? { reduceMotion ? nil : CameraAppearance.transition }
+
+    private var canDim: Bool {
+        dimControls && chromeVisible && scenePhase == .active && !keepControlsOpen && contrast != .increased &&
+        !reduceTransparency && !textSize.isAccessibilitySize && !showSupport && !showLibrary &&
+        model.canConfigure && model.camera.running && !model.camera.previewUnavailable &&
+        !model.panoramaSelected && model.countdown == 0 && !showsZoom && brightnessTarget == nil &&
+        controlHint == nil && !showDualTip
+    }
+    private var secondaryOpacity: Double { controlsDimmed && canDim ? 0.65 : 1 }
+
+    private var levelVisible: Bool {
+        showHorizon && chromeVisible && scenePhase == .active && !showSupport && !showLibrary &&
+        model.camera.running && !model.camera.cooling && !model.camera.previewUnavailable &&
+        !model.panoramaSelected && !model.busy && model.countdown == 0
+    }
+
+    private func selectionFeedback() {
+        guard model.haptics, scenePhase == .active, !model.restoring, !model.camera.recording,
+              !model.busy, !model.camera.cooling else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastSelectionTime > 0.12 else { return }
+        lastSelectionTime = now
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
     private var menuShortcutsEnabled: Binding<Bool> {
         Binding(get: { quickAccess && showQuickControls }, set: { enabled in
             quickAccess = enabled; showQuickControls = enabled
@@ -245,34 +310,36 @@ struct CameraView: View {
                 if model.camera.dualEnabled {
                     GeometryReader { geometry in
                         let bounds = CGRect(origin: .zero, size: geometry.size)
-                        let area = companionArea(in: bounds)
-                        let insetFrame = companionFrame(in: area, bounds: bounds, translation: companionDrag)
+                        let placement = companionPlacement(in: bounds)
+                        let split = enlargedDualIndex == nil
+                        let width = split && landscape ? max(0, bounds.width - 4) / 2 : bounds.width
+                        let height = split && !landscape ? max(0, bounds.height - 4) / 2 : bounds.height
                         ZStack(alignment: .topLeading) {
                             ForEach(0..<2, id: \.self) { index in
-                                let inset = largeDualIndex != nil && largeDualIndex != index
-                                let width = inset ? insetFrame.width : enlargedDualIndex == nil && landscape ? max(0, geometry.size.width - 4) / 2 : geometry.size.width
-                                let height = enlargedDualIndex == nil ? (landscape ? geometry.size.height : max(0, geometry.size.height - 4) / 2) :
-                                    inset ? insetFrame.height : geometry.size.height
-                                dualViewfinder(zoomText(zoomState(index).value), index: index,
-                                               topInset: !inset && (landscape || index == 0 || enlargedDualIndex != nil) ? dualTopInset - previewTopInset : 8,
-                                               bottomInset: !inset && (landscape || index == 1 || enlargedDualIndex != nil) ? overlaidFooterHeight : 0,
-                                               obscuredRect: !inset && !expandedCompanion && enlargedDualIndex != nil ? insetFrame : .zero)
-                                    .allowsHitTesting(!inset)
-                                    .accessibilityHidden(inset)
-                                    .overlay {
-                                        if inset { companionControls(index: index, area: area, bounds: bounds) }
-                                    }
-                                    .frame(width: width, height: height)
-                                    .clipShape(RoundedRectangle(cornerRadius: inset ? 12 : 0))
-                                    .overlay { RoundedRectangle(cornerRadius: inset ? 12 : 0).strokeBorder(.white.opacity(inset ? 0.25 : 0), lineWidth: 2).allowsHitTesting(false) }
-                                    .offset(x: inset ? insetFrame.minX : enlargedDualIndex == nil && landscape ? CGFloat(index) * (width + 4) : 0,
-                                            y: enlargedDualIndex == nil ? (landscape ? 0 : CGFloat(index) * (height + 4)) : inset ? insetFrame.minY : 0)
+                                let inset = !split && largeDualIndex != index
+                                let normal = CGRect(x: split && landscape ? CGFloat(index) * (width + 4) : 0,
+                                                    y: split && !landscape ? CGFloat(index) * (height + 4) : 0,
+                                                    width: width, height: height)
+                                let preview = dualViewfinder(zoomText(zoomState(index).value), index: index,
+                                    topInset: !inset && (landscape || index == 0 || !split) ? dualTopInset - previewTopInset : 8,
+                                    bottomInset: !inset && (landscape || index == 1 || !split) ? overlaidFooterHeight : 0,
+                                    obscuredRect: !inset && !expandedCompanion && !split ? placement.frame : .zero)
+                                DualLensSurface(content: preview, normalFrame: normal,
+                                    placement: inset ? placement : nil, name: dualLensName(index),
+                                    showControls: chromeVisible, controlOpacity: secondaryOpacity, overlayColor: overlayColor,
+                                    commit: savePlacement, swap: { swapCompanion(index) },
+                                    expand: { expandCompanion(index) }, cycleSize: { cycleCompanionSize(placement) },
+                                    nextCorner: {
+                                        pinCompanion((dualCorner + 1) % 4)
+                                    })
                                     .opacity(inset && expandedCompanion ? 0 : 1)
                                     .allowsHitTesting(!(inset && expandedCompanion))
                                     .accessibilityHidden(inset && expandedCompanion)
                                     .zIndex(inset ? 1 : 0)
                             }
+                            floatingTip(placement)
                         }
+                        .frame(width: bounds.width, height: bounds.height, alignment: .topLeading)
                     }
                     .padding(.top, previewTopInset).padding(.bottom, previewBottomInset)
                     .allowsHitTesting(!panelOpen)
@@ -281,6 +348,7 @@ struct CameraView: View {
                     GuidedCameraPreview(guides: model.guides, engine: model.engine, onFocus: model.focus, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: model.canConfigure && !panelOpen, showsFocusFeedback: model.canConfigure && !panelOpen, focusState: model.camera.focusStates.first ?? "Auto focus", exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && (!panelOpen || quickPanelVisible), hidesGuides: panelOpen, onImageFrame: { localImageFrame = $0 }, controlStripHeight: overlaidFooterHeight, topControlStripHeight: (separateControlBands ? 0 : headerHeight) + (brightnessTarget == -1 ? inlineBrightnessHeight : 0), focusExclusionRects: [zoomControlsFrame.offsetBy(dx: 0, dy: -previewTopInset)])
                         .accessibilityLabel("Camera viewfinder")
                         .simultaneousGesture(zoomGesture(nil))
+                        .overlay { if levelVisible { HorizonGuide() } }
                         .allowsHitTesting(!panelOpen)
                         .accessibilityHidden(panelOpen)
                         .padding(.top, previewTopInset)
@@ -314,6 +382,9 @@ struct CameraView: View {
 
     private func cameraPresentation(landscape: Bool) -> some View {
         cameraPreviewContent(landscape: landscape)
+        .overlay {
+            LensTransitionShade(switching: model.switchingLens, largeLens: model.camera.dualEnabled ? largeDualIndex : nil)
+        }
         .overlay(alignment: .topLeading) {
             if chromeVisible && !portraitDeck && !model.camera.dualEnabled && PreviewGeometry.isValid(zoomControlsFrame) {
                 viewfinderControls
@@ -378,6 +449,7 @@ struct CameraView: View {
         .overlay(alignment: .top) {
             if chromeVisible || showsQuickToolbar {
                 captureHUD
+                    .opacity(secondaryOpacity)
                     .background {
                         if separateControlBands { Color.black.ignoresSafeArea(edges: .top).allowsHitTesting(false) }
                     }
@@ -416,40 +488,48 @@ struct CameraView: View {
             if showsCaptureInfo { toolPath = [] }
             expandedCompanion = false
             selectedDualIndex = enlargedDualIndex ?? 0
-            dismissControlHint(); showsZoom = false; zoomDismissTask?.cancel(); closeBrightness(); pinchStart = nil; pinchDeviceID = nil }
+            dismissControlHint(); closeZoom(); closeBrightness()
+        }
         .onChange(of: model.mode) { _, _ in
             if showsCaptureInfo { toolPath = [] }
-            dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
+            dismissControlHint(); closeBrightness(); closeZoom()
+        }
         .onChange(of: model.panoramaSelected) { _, _ in
             if showsCaptureInfo { toolPath = [] }
-            dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel(); pinchStart = nil; pinchDeviceID = nil }
-        .onChange(of: model.effectivePhotoAspect) { _, _ in
-            dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel()
-            pinchStart = nil; pinchDeviceID = nil
+            dismissControlHint(); closeBrightness(); closeZoom()
         }
-        .onChange(of: viewport) { _, _ in dismissControlHint() }
+        .onChange(of: model.effectivePhotoAspect) { _, _ in
+            dismissControlHint(); closeBrightness(); closeZoom()
+        }
+        .onChange(of: viewport) { _, _ in
+            dismissControlHint()
+            if pinch.initial != nil { closeZoom() }
+        }
         .onChange(of: model.panoramaRunning) { _, running in
             // Stitch needs its separate Finish and Undo actions within reach.
             if running && model.panoramaMethod == .stitch { setControlsCollapsed(false) }
         }
         .onChange(of: model.canConfigure) { _, ready in
             if !ready {
-                showsZoom = false; zoomDismissTask?.cancel(); closeBrightness()
-                pinchStart = nil; pinchDeviceID = nil
+                closeZoom(); closeBrightness()
             }
         }
         .onChange(of: model.camera.selectedID) { _, _ in
-            closeBrightness(); showsZoom = false; zoomDismissTask?.cancel()
-            pinchStart = nil; pinchDeviceID = nil
+            closeBrightness(); closeZoom()
         }
     }
 
     private func cameraLensInteraction(landscape: Bool) -> some View {
         cameraCaptureChanges(landscape: landscape)
+        // SwiftUI can cancel a gesture without calling onEnded.
+        .onChange(of: pinching) { _, active in
+            if !active && pinch.initial != nil { closeZoom() }
+        }
         .onChange(of: showsZoom) { _, open in
             if open { closeBrightness() }
         }
         .onChange(of: enlargedDualIndex) { _, index in
+            if pinch.initial != nil { closeZoom() }
             expandedCompanion = false
             if let index { selectedDualIndex = index }
             closeBrightness()
@@ -457,20 +537,54 @@ struct CameraView: View {
         .onAppear { selectedDualIndex = largeDualIndex ?? 0 }
     }
 
-    private func cameraInteraction(landscape: Bool) -> some View {
+    private func cameraFeedback(landscape: Bool) -> some View {
         cameraLensInteraction(landscape: landscape)
+            // Observe completed taps without claiming drags, pinches or focus.
+            .simultaneousGesture(SpatialTapGesture().onEnded { _ in
+                if canDim { lastInteraction &+= 1 }
+            })
+            .onChange(of: canDim) { _, _ in lastInteraction &+= 1 }
+            .onChange(of: model.switchingLens) { _, switching in
+                if switching { selectionFeedback() }
+            }
+            .onChange(of: largeDualIndex) { old, new in
+                if old != nil && new != nil && model.camera.dualEnabled { selectionFeedback() }
+            }
+            .onChange(of: deckZoom) { old, new in
+                guard model.haptics, !old.deviceID.isEmpty, old.deviceID == new.deviceID, old.value != new.value else { return }
+                if CameraChromePolicy.crossedStop(from: old.value, to: new.value, stops: availableZoomChoices.map(\.value)) {
+                    selectionFeedback()
+                }
+            }
+            .task(id: lastInteraction) {
+                withAnimation(controlAnimation) { controlsDimmed = false }
+                guard canDim else { return }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                guard !Task.isCancelled && canDim else { return }
+                withAnimation(controlAnimation) { controlsDimmed = true }
+            }
+    }
+
+    private func cameraInteraction(landscape: Bool) -> some View {
+        cameraFeedback(landscape: landscape)
         .onChange(of: model.sceneAdvice) { _, _ in dismissedSceneAdvice = nil }
         .onChange(of: model.message) { _, _ in dismissedStatus = nil }
+        .onChange(of: keepControlsOpen) { _, keepOpen in
+            guard keepOpen else { return }
+            controlHintDismissTask?.cancel()
+            zoomDismissTask?.cancel()
+            brightnessDismissTask?.cancel()
+        }
         .onChange(of: model.modeAdvice) { _, _ in dismissedModeAdvice = nil }
         .task(id: transitionLabel) {
             visibleTransition = nil
             guard let label = transitionLabel else { return }
             do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
             guard !Task.isCancelled, transitionLabel == label else { return }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { visibleTransition = label }
+            withAnimation(controlAnimation) { visibleTransition = label }
         }
         .onChange(of: panelOpen) { _, open in
-            if open { dismissControlHint(); setControlsCollapsed(false); showsZoom = false; zoomDismissTask?.cancel(); closeBrightness() }
+            if open { dismissControlHint(); setControlsCollapsed(false); closeZoom(); closeBrightness() }
         }
     }
 
@@ -479,9 +593,9 @@ struct CameraView: View {
             if model.permission == .authorized { cameraInteraction(landscape: landscape) }
             else { cameraAccess }
         }
-        .onDisappear { dismissControlHint(); zoomDismissTask?.cancel(); closeBrightness(); model.setActive(false) }
-        .sheet(isPresented: Binding(get: { !panelOpen && ((showsZoom && compactZoomPresentation && pinchStart == nil) || (brightnessTarget != nil && compactBrightnessPresentation)) }, set: { open in
-            if !open { showsZoom = false; zoomDismissTask?.cancel(); closeBrightness() }
+        .onDisappear { dismissControlHint(); closeZoom(); closeBrightness(); model.setActive(false) }
+        .sheet(isPresented: Binding(get: { !panelOpen && ((showsZoom && compactZoomPresentation && pinch.initial == nil) || (brightnessTarget != nil && compactBrightnessPresentation)) }, set: { open in
+            if !open { closeZoom(); closeBrightness() }
         })) {
             ScrollView {
                 if let target = brightnessTarget { brightnessAdjustment(target == -1 ? nil : target).padding(16) }
@@ -510,11 +624,11 @@ struct CameraView: View {
                 showsRecent = false
                 showsCaptureInfo = false
                 closeBrightness()
-                showsZoom = false
+                closeZoom()
             }
         }
         .onChange(of: scenePhase) {
-            if scenePhase != .active { dismissControlHint(); closeBrightness(); showsZoom = false; zoomDismissTask?.cancel() }
+            if $0 != .active { dismissControlHint(); closeBrightness(); closeZoom() }
             if $0 == .background { model.enteredBackground() }
             model.setActive($0 == .active)
         }
@@ -545,17 +659,20 @@ struct CameraView: View {
             let controls = controlsCollapsed || isCompanion ? CGRect.zero : PreviewGeometry.lensControlFrame(image: visibleImage, bounds: bounds,
                 topInset: topInset, bottomInset: bottomInset, height: height, obscured: obscuredRect)
             CameraPreview(engine: model.engine, onFocus: { point, locked in
-                guard !panelOpen else { return }
-                selectedDualIndex = index
+                guard !panelOpen, !isCompanion else { return }
+                selectDualTarget(index)
                 model.focusDual(at: point, index: index, locked: locked)
-            }, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: !panelOpen && model.canConfigure, secondary: index == 1,
-                showsFocusFeedback: !panelOpen && model.canConfigure && (model.exposurePointOnly || (model.camera.dualFocusSupported.indices.contains(index) && model.camera.dualFocusSupported[index])),
+            }, fillView: false, aspectRatio: model.effectivePhotoAspect, allowsFocus: !isCompanion && !panelOpen && model.canConfigure, secondary: index == 1,
+                showsFocusFeedback: !isCompanion && !panelOpen && model.canConfigure && (model.exposurePointOnly || (model.camera.dualFocusSupported.indices.contains(index) && model.camera.dualFocusSupported[index])),
                 focusState: model.camera.focusStates.indices.contains(index) ? model.camera.focusStates[index] : "Auto focus",
                 exposureOnly: model.exposurePointOnly, showsGrid: showsGrid && (!panelOpen || quickPanelVisible),
                 onImageFrame: { dualImageFrames[index] = $0 }, controlStripHeight: bottomInset,
-                topControlStripHeight: topInset, focusExclusionRects: [controls])
+                topControlStripHeight: topInset, focusExclusionRects: [controls, obscuredRect])
                 .background(.black)
                 .simultaneousGesture(zoomGesture(index))
+                .overlay {
+                    if levelVisible && (largeDualIndex ?? selectedDualIndex) == index { HorizonGuide() }
+                }
                 .overlay(alignment: .topLeading) {
                     if chromeVisible && enlargedDualIndex == nil && selectedDualIndex == index && PreviewGeometry.isValid(visibleImage) {
                         Rectangle().strokeBorder(selection.opacity(0.8), lineWidth: 1)
@@ -568,6 +685,7 @@ struct CameraView: View {
                     if chromeVisible && PreviewGeometry.isValid(controls) {
                         VStack(spacing: 6) {
                             dualLensControls(title, index: index, compact: controls.width < 280)
+                                .opacity(secondaryOpacity)
                             if inlineBrightness { brightnessAdjustment(index).transition(.opacity) }
                             if !portraitDeck && showsZoom && selectedDualIndex == index && !compactZoomPresentation { zoomDial.transition(.opacity) }
                         }
@@ -588,105 +706,37 @@ struct CameraView: View {
         return index == 0 ? "Main" : "Ultra Wide"
     }
 
+    private func selectDualTarget(_ index: Int) {
+        guard selectedDualIndex != index else { return }
+        // An open editor belongs to the lens that opened it.
+        closeZoom()
+        closeBrightness()
+        selectedDualIndex = index
+    }
+
     private func swapCompanion(_ index: Int) {
-        showsZoom = false
+        if showFloatingTip { floatingTipDismissed = true }
+        closeZoom()
         closeBrightness()
         expandedCompanion = false
         enlargedDualIndex = index
         selectedDualIndex = index
     }
 
-    private func companionControls(index: Int, area: CGRect, bounds: CGRect) -> some View {
-        let drag = DragGesture(minimumDistance: 6, coordinateSpace: .global)
-            .updating($companionDrag) { value, delta, _ in delta = value.translation }
-            .onEnded { value in
-                let frame = companionFrame(in: area, bounds: bounds, translation: value.translation)
-                guard PreviewGeometry.isValid(frame) else { return }
-                if area.width > frame.width { companionX = Double((frame.minX - area.minX) / (area.width - frame.width)) }
-                if area.height > frame.height { companionY = Double((frame.minY - area.minY) / (area.height - frame.height)) }
-            }
-        let resize = MagnificationGesture()
-            .updating($companionMagnification) { scale, value, _ in value = scale }
-            .onEnded { scale in companionScale = min(0.62, max(0.30, companionScale * Double(scale))) }
-        return ZStack(alignment: .bottomTrailing) {
-            Color.clear.contentShape(Rectangle())
-                .gesture(drag.exclusively(before: TapGesture().onEnded { swapCompanion(index) }))
-                .simultaneousGesture(resize)
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel(dualLensName(index) + " floating preview")
-                .accessibilityHint("Tap to swap cameras. Drag to move or pinch to resize.")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction { swapCompanion(index) }
-                .accessibilityAction(named: Text("Resize preview")) {
-                    cycleCompanionSize()
-                }
-                .accessibilityAction(named: Text("Move to next corner")) {
-                    dualCorner = (dualCorner + 1) % 4
-                    companionX = -1; companionY = -1
-                }
-            if chromeVisible {
-                Text(dualLensName(index)).font(.caption2.weight(.semibold)).lineLimit(1)
-                    .padding(.horizontal, 6).padding(.vertical, 3).background(overlayColor, in: Capsule())
-                    .padding(5).padding(.trailing, 38).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .allowsHitTesting(false).accessibilityHidden(true)
-                ViewThatFits {
-                    VStack(spacing: 0) {
-                        HStack {
-                            Spacer(minLength: 0)
-                            Button { expandCompanion(index) } label: {
-                                Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Expand " + dualLensName(index))
-                        }
-                        Spacer(minLength: 0)
-                        HStack(spacing: 0) {
-                            Button { swapCompanion(index) } label: {
-                                Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
-                            }.accessibilityLabel("Make " + dualLensName(index) + " the large view")
-                            Spacer(minLength: 0)
-                            Image(systemName: "arrow.down.right")
-                                .frame(width: 44, height: 44).contentShape(Rectangle())
-                                .gesture(companionResizeGesture(width: area.width))
-                                .accessibilityLabel("Resize floating preview")
-                                .accessibilityAddTraits(.isButton)
-                                .accessibilityAction { cycleCompanionSize() }
-                        }
-                    }.frame(minWidth: 88, minHeight: 88)
-                    Menu {
-                        Button("Swap cameras") { swapCompanion(index) }
-                        Button("Expand preview") { expandCompanion(index) }
-                        Button("Resize preview") { cycleCompanionSize() }
-                    } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }
-                    .accessibilityLabel(dualLensName(index) + " preview controls")
-                }
-                .font(.caption.weight(.bold)).shadow(color: .black, radius: 2)
-                .buttonStyle(.plain)
-            }
-        }
-    }
-
     private func expandCompanion(_ index: Int) {
         selectedDualIndex = index
-        closeBrightness(); showsZoom = false
+        closeBrightness(); closeZoom()
         expandedCompanion = true
     }
 
-    private func cycleCompanionSize() {
-        companionScale = companionScale < 0.44 ? 0.50 : companionScale < 0.55 ? 0.62 : 0.32
-    }
-
-    private func companionResizeGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 4, coordinateSpace: .global)
-            .updating($companionResizeDelta) { value, delta, _ in
-                delta = value.translation.width / max(1, width)
-            }
-            .onEnded { value in
-                companionScale = max(0.30, min(0.62, companionScale + Double(value.translation.width / max(1, width))))
-            }
-            .exclusively(before: TapGesture().onEnded { cycleCompanionSize() })
+    private func cycleCompanionSize(_ placement: FloatingLensPlacement) {
+        guard let next = placement.nextPreset else { return }
+        if showFloatingTip { floatingTipDismissed = true }
+        withAnimation(controlAnimation) { companionScale = Double(next) }
     }
 
     private func changePairedLayout(_ index: Int) {
-        closeBrightness(); showsZoom = false
+        closeBrightness(); closeZoom()
         if expandedCompanion {
             expandedCompanion = false
             selectedDualIndex = enlargedDualIndex ?? 0
@@ -749,8 +799,7 @@ struct CameraView: View {
         guard model.canConfigure, !model.panoramaRunning else { return }
         dismissControlHint()
         closeBrightness()
-        showsZoom = false
-        zoomDismissTask?.cancel()
+        closeZoom()
         toolPath = page.map { [$0] } ?? []
         withAnimation(controlAnimation) {
             showsRecent = false
@@ -762,10 +811,7 @@ struct CameraView: View {
         guard !collapsed || canCollapseControls else { return }
         dismissControlHint()
         closeBrightness()
-        showsZoom = false
-        zoomDismissTask?.cancel()
-        pinchStart = nil
-        pinchDeviceID = nil
+        closeZoom()
         withAnimation(controlAnimation) { controlsCollapsed = collapsed }
     }
 
@@ -777,7 +823,7 @@ struct CameraView: View {
     private func showControlHint(_ text: String) {
         controlHintDismissTask?.cancel()
         withAnimation(controlAnimation) { controlHint = text }
-        guard !UIAccessibility.isVoiceOverRunning else { return }
+        guard !keepControlsOpen else { return }
         controlHintDismissTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
             guard !Task.isCancelled else { return }
@@ -836,8 +882,7 @@ struct CameraView: View {
     }
 
     private func openBrightness(_ index: Int?) {
-        showsZoom = false
-        zoomDismissTask?.cancel()
+        closeZoom()
         brightnessDismissTask?.cancel()
         brightnessTarget = index ?? -1
     }
@@ -856,7 +901,7 @@ struct CameraView: View {
                     if let index { model.setDualBrightness(value, index: index) } else { model.exposureBias = value }
                 }), in: -2...2, step: 0.1, onEditingChanged: { editing in
                     brightnessDismissTask?.cancel()
-                    if !editing && !UIAccessibility.isVoiceOverRunning {
+                    if !editing && !keepControlsOpen {
                         brightnessDismissTask = Task { @MainActor in
                             do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
                             guard !Task.isCancelled else { return }
@@ -885,7 +930,7 @@ struct CameraView: View {
         let next: CameraArrangement = current == .dual ? .single : .dual
         return Button { model.chooseArrangement(next) } label: {
             HStack(spacing: 5) {
-                Image(systemName: current.symbol)
+                Image(systemName: current.symbol).font(CameraAppearance.controlIcon)
                 if !textSize.isAccessibilitySize {
                     Text(current.rawValue).lineLimit(1).minimumScaleFactor(0.8)
                 }
@@ -906,7 +951,7 @@ struct CameraView: View {
     private var selfieControl: some View {
         let destination = model.flipDestination
         return Button { model.chooseArrangement(destination) } label: {
-            Image(systemName: "arrow.triangle.2.circlepath.camera").font(.title3)
+            Image(systemName: "arrow.triangle.2.circlepath.camera").font(CameraAppearance.controlIcon)
                 .frame(width: 44, height: 44)
                 .foregroundStyle(model.cameraArrangement == .selfie ? selection : .white)
                 .background(Color(white: 0.15), in: Circle())
@@ -935,7 +980,7 @@ struct CameraView: View {
             if quickPanelVisible { withAnimation(controlAnimation) { showsCaptureInfo = false } }
             else { openTool() }
         } label: {
-            Image(systemName: "line.3.horizontal").font(.system(size: 18, weight: .medium))
+            Image(systemName: "line.3.horizontal").font(CameraAppearance.controlIcon)
                 .frame(width: 44, height: 44)
                 .foregroundStyle(quickPanelVisible ? selection : .white)
                 .background(Color(white: 0.15), in: Circle())
@@ -1096,16 +1141,55 @@ struct CameraView: View {
         !dualTipDismissed && !showLibrary && !showSupport && chromeVisible && !showsZoom && brightnessTarget == nil &&
         model.permission == .authorized && model.canCapture &&
         model.camera.dualAvailable && model.cameraArrangement == .single && !model.panoramaSelected &&
-        model.message == nil && model.modeAdvice == nil && model.sceneAdvice == nil &&
+        model.message == nil && visibleModeAdvice == nil && visibleSceneAdvice == nil &&
         !model.lowStorage && !model.camera.cooling && controlHint == nil && transitionLabel == nil
+    }
+
+    private var showFloatingTip: Bool {
+        !floatingTipDismissed && model.camera.dualEnabled && largeDualIndex != nil && !expandedCompanion &&
+        chromeVisible && model.canCapture && !model.panoramaSelected && !showsZoom && brightnessTarget == nil &&
+        !showLibrary && !showSupport && scenePhase == .active && controlHint == nil && model.message == nil &&
+        visibleModeAdvice == nil && visibleSceneAdvice == nil && !model.camera.cooling && !model.lowStorage && transitionLabel == nil
+    }
+
+    @ViewBuilder private func floatingTip(_ placement: FloatingLensPlacement) -> some View {
+        let frame = placement.frame
+        let above = frame.minY - placement.area.minY
+        let below = placement.area.maxY - frame.maxY
+        if showFloatingTip && PreviewGeometry.isValid(frame) {
+            let available = max(above, below) - 8
+            if available >= 60 {
+                ViewThatFits(in: .vertical) {
+                    HStack(spacing: 0) {
+                        Text(placement.nextPreset == nil
+                             ? "Drag the small view to move it. Double-tap to swap."
+                             : "Drag the small view to move it. Pinch to resize. Double-tap to swap.")
+                            .font(.caption.weight(.medium)).padding(.leading, 12).padding(.vertical, 6)
+                        Button { floatingTipDismissed = true } label: {
+                            Image(systemName: "xmark").font(.caption.bold()).frame(width: 44, height: 44)
+                        }.buttonStyle(.plain).accessibilityLabel("Dismiss Dual tips")
+                    }
+                    .background(overlayColor, in: RoundedRectangle(cornerRadius: 14))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .task(id: keepControlsOpen) {
+                        guard !keepControlsOpen else { return }
+                        do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                        if !Task.isCancelled { floatingTipDismissed = true }
+                    }
+                    Color.clear.allowsHitTesting(false)
+                }
+                .frame(width: min(340, placement.area.width), height: available, alignment: above > below ? .top : .bottom)
+                .position(x: placement.area.midX, y: above > below ? placement.area.minY + available / 2 : placement.area.maxY - available / 2)
+            }
+        }
     }
 
     private var captureStatus: some View {
         VStack(spacing: 12) {
             if showDualTip {
                 DualCameraTip(dismissed: $dualTipDismissed)
-                    .task {
-                        guard !UIAccessibility.isVoiceOverRunning else { return }
+                    .task(id: keepControlsOpen) {
+                        guard !keepControlsOpen else { return }
                         do { try await Task.sleep(for: .seconds(7)) } catch { return }
                         if !Task.isCancelled { dualTipDismissed = true }
                     }
@@ -1130,9 +1214,9 @@ struct CameraView: View {
                     .background(overlayColor, in: Capsule()).buttonStyle(.plain)
             }
             if chromeVisible {
-                if sceneHints, controlHint == nil, brightnessTarget == nil, !showsZoom,
+                if controlHint == nil, brightnessTarget == nil, !showsZoom,
                    !model.lowStorage, !model.camera.cooling, model.canConfigure, !model.panoramaSelected,
-                   model.mode == .photo, model.message == nil, model.modeAdvice == nil, let advice = model.sceneAdvice, advice != dismissedSceneAdvice {
+                   model.mode == .photo, model.message == nil, visibleModeAdvice == nil, let advice = visibleSceneAdvice {
                     HStack(spacing: 0) {
                         Button { openTool(.shoot) } label: {
                             Label(advice, systemImage: "moon").font(.caption).padding(.leading, 12).frame(minHeight: 44)
@@ -1205,7 +1289,10 @@ struct CameraView: View {
             }
             if model.lowStorage || model.camera.cooling || visibleStatusMessage != nil || model.canUseRecovery {
                 VStack(spacing: 6) {
-                    if model.lowStorage { Text("Low storage · free space before recording").font(.caption) }
+                    if model.lowStorage {
+                        Text(model.camera.recording ? "Low storage · recording may stop soon" : "Low storage · free up space for captures")
+                            .font(.caption)
+                    }
                     if model.camera.cooling { Text("iPhone is warm · processing reduced").font(.caption) }
                     if let message = visibleStatusMessage {
                         HStack(spacing: 4) {
@@ -1269,23 +1356,41 @@ struct CameraView: View {
         value.formatted(.number.precision(.fractionLength(0...2))) + "×"
     }
 
+    private func closeZoom() {
+        zoomDismissTask?.cancel()
+        pinch.reset()
+        showsZoom = false
+    }
+
     private func zoomGesture(_ index: Int?) -> some Gesture {
-        MagnificationGesture().onChanged { scale in
-            guard model.canConfigure else { return }
-            if pinchStart == nil { pinchStart = zoomState(index).value; pinchDeviceID = zoomState(index).deviceID }
-            if let index { selectedDualIndex = index }
-            zoomDismissTask?.cancel()
-            showsZoom = true
-            guard Date().timeIntervalSince(lastZoomUpdate) > 0.05 else { return }
-            lastZoomUpdate = Date()
-            model.engine.setZoom((pinchStart ?? 1) * Double(scale), deviceID: pinchDeviceID ?? "", dualIndex: index)
-        }.onEnded { scale in
-            if model.canConfigure, let start = pinchStart, let id = pinchDeviceID {
-                model.engine.setZoom(start * Double(scale), deviceID: id, dualIndex: index)
+        MagnificationGesture()
+            .updating($pinching) { _, active, _ in active = true }
+            .onChanged { scale in
+                guard model.canConfigure, scenePhase == .active, !panelOpen else { return }
+                let camera = zoomState(index)
+                let beginning = pinch.initial == nil
+                guard let target = pinch.update(camera: camera, index: index, scale: scale,
+                                                now: ProcessInfo.processInfo.systemUptime) else { return }
+                if beginning {
+                    if let index { selectedDualIndex = index }
+                    zoomDismissTask?.cancel()
+                    showsZoom = true
+                }
+                model.engine.setZoom(target, deviceID: camera.deviceID, dualIndex: index)
             }
-            pinchStart = nil; pinchDeviceID = nil
-            dismissZoomLater()
-        }
+            .onEnded { scale in
+                guard pinch.initial != nil, pinch.index == index else { return }
+                defer { pinch.reset() }
+                let camera = zoomState(index)
+                guard model.canConfigure, scenePhase == .active, !panelOpen,
+                      let target = pinch.update(camera: camera, index: index, scale: scale,
+                                                now: ProcessInfo.processInfo.systemUptime, final: true) else {
+                    closeZoom()
+                    return
+                }
+                model.engine.setZoom(target, deviceID: camera.deviceID, dualIndex: index)
+                dismissZoomLater()
+            }
     }
 
     private var zoomDial: some View {
@@ -1294,20 +1399,20 @@ struct CameraView: View {
         return CameraZoomDial(value: zoom.value, minimum: zoom.minimum, maximum: zoom.maximum,
             stops: [zoom.minimum] + availableZoomChoices.map(\.value) + [zoom.maximum],
             title: index.map(dualLensName) ?? (model.selectedLens?.name ?? "Zoom"),
-            background: overlayColor, selection: selection, enabled: model.canConfigure,
+            background: overlayColor, selection: selection, enabled: model.canConfigure, pinching: pinching,
             changed: { value in
                 guard model.canConfigure else { return }
                 model.engine.setZoom(value, deviceID: zoom.deviceID, dualIndex: index)
             }, editing: { editing in
                 zoomDismissTask?.cancel()
                 if !editing { dismissZoomLater() }
-            }, close: { showsZoom = false; zoomDismissTask?.cancel() })
+            }, close: closeZoom)
             .id(zoom.deviceID).frame(height: dialHeight)
     }
 
     private func dismissZoomLater() {
         zoomDismissTask?.cancel()
-        guard !UIAccessibility.isVoiceOverRunning else { return }
+        guard !keepControlsOpen else { return }
         zoomDismissTask = Task { @MainActor in
             do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
             showsZoom = false
@@ -1358,7 +1463,7 @@ struct CameraView: View {
                 else if model.camera.dualEnabled {
                     guard let index = model.camera.zooms.firstIndex(where: { $0.deviceID == choice.lens.id }), index < 2 else { return }
                     if let large = largeDualIndex, large != index { swapCompanion(index) }
-                    else { selectedDualIndex = index }
+                    else { selectDualTarget(index) }
                     model.engine.setZoom(choice.value, deviceID: choice.lens.id, dualIndex: index, animated: !reduceMotion)
                 } else { model.selectZoom(choice) }
             } label: {
@@ -1367,6 +1472,7 @@ struct CameraView: View {
                     .frame(minWidth: 38, minHeight: 38)
                     .foregroundStyle(selected ? selection : .white)
                     .background(selected ? selection.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 19, style: .circular))
+                    .animation(controlAnimation, value: selected)
                     .padding(3).contentShape(Rectangle())
             }.accessibilityLabel("\(zoomText(choice.value)) zoom")
                 .buttonStyle(hintStyle("\(zoomText(choice.value)) · select this perspective"))
@@ -1447,6 +1553,7 @@ struct CameraView: View {
                 }.transition(.opacity)
             }
         }.disabled(panelOpen).foregroundStyle(.white)
+            .opacity(secondaryOpacity)
             .padding(.horizontal, 4).contentShape(Rectangle()).onTapGesture {}
     }
 
@@ -1484,7 +1591,7 @@ struct CameraView: View {
                 Button { model.chooseCaptureMode(index) } label: {
                     Group {
                         if landscape || textSize.isAccessibilitySize {
-                            Image(systemName: item.icon).font(.system(size: 17, weight: .medium))
+                            Image(systemName: item.icon).font(CameraAppearance.controlIcon)
                         } else {
                             Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
                         }
@@ -1494,6 +1601,7 @@ struct CameraView: View {
                     .overlay(alignment: .bottom) {
                         if selected { Circle().fill(selection).frame(width: 5, height: 5).padding(.bottom, 2) }
                     }
+                    .animation(controlAnimation, value: selected)
                     .contentShape(Rectangle())
                 }.buttonStyle(.plain)
                     .accessibilityLabel(index == 1 ? "Panorama" : item.title)
@@ -1505,6 +1613,7 @@ struct CameraView: View {
             }
         }
         .padding(.horizontal, 4)
+        .opacity(secondaryOpacity)
         .contentShape(Rectangle())
         .accessibilityElement(children: .contain)
         .accessibilityHint("Swipe up for quick controls or down to hide controls.")
@@ -1515,7 +1624,7 @@ struct CameraView: View {
     private func browsePhotos() {
         guard model.canConfigure else { return }
         showsRecent = false
-        showsZoom = false
+        closeZoom()
         closeBrightness()
         showLibrary = true
     }
@@ -1558,6 +1667,11 @@ struct CameraView: View {
         .disabled(!model.canConfigure)
     }
 
+    private var showPairConfirmation: Bool {
+        model.camera.dualEnabled && model.message == PhotoSaveStatus.dualSuccess && !model.busy && !model.configuring &&
+        model.mode == .photo && !model.panoramaSelected && model.countdown == 0
+    }
+
     private var shutterControl: some View {
         Button { showsCaptureInfo = false; showsRecent = false; model.shutter() } label: {
             VStack(spacing: 4) {
@@ -1578,10 +1692,32 @@ struct CameraView: View {
                 }
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if showPairConfirmation {
+                Image(systemName: "checkmark.circle.fill").font(.title2)
+                    .symbolRenderingMode(.palette).foregroundStyle(.black, selection)
+                    .background(selection, in: Circle())
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                    .transition(.opacity)
+            }
+        }
+        .animation(controlAnimation, value: showPairConfirmation)
         .accessibilityLabel(shutterLabel)
-        .accessibilityValue(model.shutterStatus)
+        .accessibilityValue(showPairConfirmation ? PhotoSaveStatus.dualSuccess : model.shutterStatus)
         .disabled(!model.canShutter)
         .opacity(model.canShutter ? 1 : 0.4)
+    }
+
+    private func recordingCapacity(_ minutes: Int) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: "internaldrive").font(CameraAppearance.controlIcon)
+            Text(minutes == 0 ? "<1 min" : "~\(minutes) min")
+                .font(.caption2.weight(.semibold)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Estimated recording time remaining")
+        .accessibilityValue(minutes == 0 ? "Less than one minute" : minutes == 1 ? "About one minute" : "About \(minutes) minutes")
     }
 
     private var shutterLabel: String {
@@ -1602,7 +1738,7 @@ struct CameraView: View {
 
     private func headerValueLabel(_ title: String, value: String, icon: String, caption: String? = nil) -> some View {
         HStack(spacing: 3) {
-            Image(systemName: icon).font(.body)
+            Image(systemName: icon).font(CameraAppearance.controlIcon)
             if let caption { Text(caption).font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1) }
         }
         .frame(minWidth: 44, minHeight: 44)
@@ -1655,15 +1791,17 @@ struct CameraView: View {
                                     .font(.caption.weight(.semibold)).frame(minWidth: 60, minHeight: 48)
                             }.disabled(!model.canUndoPanorama)
                                 .accessibilityLabel("Remove last panorama photo")
-                        } else { libraryControl }
+                        } else { libraryControl.opacity(secondaryOpacity) }
                     }.frame(maxWidth: .infinity)
                 }
                 shutterControl
                 if !controlsCollapsed {
                     Group {
                         if stitching { stitchFinishControl.font(.caption.weight(.semibold)).frame(minWidth: 60, minHeight: 48) }
-                        else if model.mode == .photo { selfieControl }
-                        else { Color.clear.frame(width: 44, height: 44).accessibilityHidden(true) }
+                        else if model.mode == .photo { selfieControl.opacity(secondaryOpacity) }
+                        else if let minutes = model.remainingVideoMinutes, !model.configuring {
+                            recordingCapacity(minutes)
+                        } else { Color.clear.frame(width: 44, height: 44).accessibilityHidden(true) }
                     }.frame(maxWidth: .infinity)
                 }
             }
@@ -2087,9 +2225,11 @@ struct CameraView: View {
             }
 
             CameraSettingsSection("Preferences") {
+                preference("Horizon level", icon: "level", isOn: $showHorizon)
+                preference("Dim idle controls", icon: "moon.circle", isOn: $dimControls)
                 preference("Rotate layout", icon: "rotate.right", isOn: $adaptiveLayout)
                 preference("Low-light hints", icon: "moon", isOn: $sceneHints)
-                preference("Capture vibrations", icon: "iphone.radiowaves.left.and.right", isOn: $model.haptics)
+                preference("Camera vibrations", icon: "iphone.radiowaves.left.and.right", isOn: $model.haptics)
                 preference("Remember controls", icon: "clock.arrow.circlepath", isOn: $rememberSetup)
                 preference("Tool explanations", icon: "questionmark.circle", isOn: $showHelp)
                 preference("Photo details", icon: "photo", isOn: $showCaptureDetails)
@@ -2122,7 +2262,7 @@ struct CameraView: View {
     private var floatingCornerPicker: some View {
         LabeledContent {
             Picker("Floating corner", selection: Binding(get: { companionX >= 0 || companionY >= 0 ? -1 : dualCorner }, set: { corner in
-                dualCorner = corner; companionX = -1; companionY = -1
+                if (0...3).contains(corner) { pinCompanion(corner) }
             })) {
                 if companionX >= 0 || companionY >= 0 { Text("Custom").tag(-1).disabled(true) }
                 Text("Top left").tag(0); Text("Top right").tag(1)
@@ -2385,6 +2525,7 @@ private enum CameraToolPage: String, Hashable {
 /// Both edges use the same center of curvature, including at larger text sizes.
 private struct CameraSegments<Value: Hashable>: View {
     let title: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var selection: Value
     let values: [Value]
     let label: (Value) -> String
@@ -2429,6 +2570,7 @@ private struct CameraSegments<Value: Hashable>: View {
                     .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(selected ? Color.black : .white)
                     .background(selected ? CameraAppearance.selection : Color.clear, in: shape)
+                    .animation(reduceMotion ? nil : CameraAppearance.transition, value: selected)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -2947,6 +3089,171 @@ struct ZoomableCapture: UIViewRepresentable {
     func updateUIView(_ uiView: ZoomView, context: Context) {}
 }
 
+// Fade only the live image. Never snapshot the session or animate its layout.
+private struct LensTransitionShade: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let switching: Bool
+    let largeLens: Int?
+    @State private var swapping = false
+
+    var body: some View {
+        Color.black.opacity(!reduceMotion && (switching || swapping) ? 0.22 : 0)
+            .allowsHitTesting(false).accessibilityHidden(true)
+            .animation(reduceMotion ? nil : CameraAppearance.transition, value: switching)
+            .onChange(of: largeLens) { old, new in
+                if !reduceMotion && old != nil && new != nil {
+                    withAnimation(.easeOut(duration: 0.07)) { swapping = true }
+                }
+            }
+            .task(id: swapping) {
+                guard swapping else { return }
+                do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+                withAnimation(reduceMotion ? nil : CameraAppearance.transition) { swapping = false }
+            }
+    }
+}
+
+// Each lens keeps its own preview identity across swaps. Only this surface
+// tracks the finger. Both camera layers retain their layout during a gesture.
+private struct DualLensSurface<Content: View>: View {
+    let content: Content
+    let normalFrame: CGRect
+    let placement: FloatingLensPlacement?
+    let name: String
+    let showControls: Bool
+    let controlOpacity: Double
+    let overlayColor: Color
+    let commit: (FloatingLensPlacement, FloatingLensPlacement.Motion) -> Void
+    let swap: () -> Void
+    let expand: () -> Void
+    let cycleSize: () -> Void
+    let nextCorner: () -> Void
+
+    @GestureState private var moving = false
+    @State private var motion: FloatingLensPlacement.Motion?
+    @GestureState private var handleDelta: CGSize? = nil
+
+    var body: some View {
+        let active = handleDelta.map { FloatingLensPlacement.Motion.handle($0) } ?? motion
+        let current = active.flatMap { placement?.applying($0) } ?? placement
+        let frame = current?.frame ?? normalFrame
+        let canvas = placement?.canvasSize ?? normalFrame.size
+        let factor = canvas.width > 0 ? frame.width / canvas.width : 1
+        let shape = RoundedRectangle(cornerRadius: placement == nil ? 0 : 12)
+        content
+            .allowsHitTesting(placement == nil)
+            .accessibilityHidden(placement != nil)
+            .frame(width: canvas.width, height: canvas.height)
+            .scaleEffect(factor, anchor: .topLeading)
+            .frame(width: frame.width, height: frame.height, alignment: .topLeading)
+            .overlay {
+                if let placement, PreviewGeometry.isValid(frame) {
+                    controls(placement, size: frame.size)
+                        .opacity(active == nil ? controlOpacity : 1)
+                }
+            }
+            .clipShape(shape)
+            .overlay {
+                if placement != nil {
+                    shape.strokeBorder(.white.opacity(0.25), lineWidth: 2).allowsHitTesting(false)
+                }
+            }
+            .offset(x: frame.minX, y: frame.minY)
+            .transaction { transaction in
+                if active != nil {
+                    transaction.disablesAnimations = true
+                    transaction.animation = nil
+                }
+            }
+    }
+
+    private func controls(_ start: FloatingLensPlacement, size: CGSize) -> some View {
+        let canResize = start.nextPreset != nil
+        let move = DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .simultaneously(with: MagnifyGesture())
+            .map { value in
+                FloatingLensPlacement.Motion.combined(previous: motion, translation: value.first?.translation,
+                                                      magnification: value.second?.magnification)
+            }
+            .updating($moving) { _, active, _ in active = true }
+            .onChanged { motion = $0 }
+            .onEnded { result in
+                motion = nil
+                commit(start.applying(result), result)
+            }
+        let resize = DragGesture(minimumDistance: 2, coordinateSpace: .global)
+            .updating($handleDelta) { value, state, _ in state = value.translation }
+            .onEnded { value in
+                let result = FloatingLensPlacement.Motion.handle(value.translation)
+                commit(start.applying(result), result)
+            }
+            .exclusively(before: TapGesture().onEnded { cycleSize() })
+        return ZStack(alignment: .bottomTrailing) {
+            Color.clear.contentShape(Rectangle())
+                .gesture(move.exclusively(before: TapGesture(count: 2).onEnded { swap() }))
+                .onChange(of: moving) { _, active in
+                    if !active { motion = nil }
+                }
+                .onDisappear { motion = nil }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(name + " floating preview")
+                .accessibilityHint(canResize ? "Double-tap to swap cameras. Drag to move or pinch to resize." : "Double-tap to swap cameras. Drag to move.")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { swap() }
+                .accessibilityActions {
+                    if canResize { Button("Resize preview", action: cycleSize) }
+                }
+                .accessibilityAction(named: Text("Move to next corner")) {
+                    nextCorner()
+                }
+            if showControls {
+                Text(name).font(.caption2.weight(.semibold)).lineLimit(1)
+                    .padding(.horizontal, 6).padding(.vertical, 3).background(overlayColor, in: Capsule())
+                    .padding(5).padding(.trailing, 38).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+                // Keep the handle mounted when shrinking past the compact menu threshold.
+                Group {
+                    if handleDelta != nil || (size.width >= 88 && size.height >= 88) {
+                        VStack(spacing: 0) {
+                            HStack {
+                                Spacer(minLength: 0)
+                                Button { expand() } label: {
+                                    Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                                }.accessibilityLabel("Expand " + name)
+                            }
+                            Spacer(minLength: 0)
+                            HStack(spacing: 0) {
+                                Button { swap() } label: {
+                                    Image(systemName: "arrow.up.arrow.down").frame(width: 44, height: 44)
+                                }.accessibilityLabel("Make " + name + " the large view")
+                                Spacer(minLength: 0)
+                                if canResize || handleDelta != nil {
+                                    Image(systemName: "arrow.down.right")
+                                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                                        .gesture(resize)
+                                        .accessibilityLabel("Resize floating preview")
+                                        .accessibilityAddTraits(.isButton)
+                                        .accessibilityAction { cycleSize() }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    } else {
+                        Menu {
+                            Button("Swap cameras") { swap() }
+                            Button("Expand preview") { expand() }
+                            if canResize { Button("Resize preview", action: cycleSize) }
+                        } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }
+                        .accessibilityLabel(name + " preview controls")
+                    }
+                }
+                .font(.caption.weight(.bold)).shadow(color: .black, radius: 2)
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
 private struct CameraZoomDial: View {
     let value: Double
     let minimum: Double
@@ -2956,16 +3263,19 @@ private struct CameraZoomDial: View {
     let background: Color
     let selection: Color
     let enabled: Bool
+    let pinching: Bool
     var changed: (Double) -> Void
     var editing: (Bool) -> Void
     var close: () -> Void
-    @State private var dragStart: Double?
-    @State private var draft: Double?
-    @State private var awaitingValue: Double?
+    @GestureState private var dragging = false
+    @State private var draft = ZoomDialDraft()
     @State private var lastSent = 0.0
 
-    private var displayed: Double { ZoomDialScale.clamped(draft ?? value, minimum: minimum, maximum: maximum) }
+    private var displayed: Double {
+        ZoomDialScale.clamped(pinching ? value : (draft.value ?? value), minimum: minimum, maximum: maximum)
+    }
     private var canAdjust: Bool { enabled && minimum.isFinite && maximum.isFinite && minimum > 0 && maximum > minimum }
+    private var acceptsDialInput: Bool { canAdjust && !pinching }
 
     var body: some View {
         VStack(spacing: 4) {
@@ -3016,30 +3326,33 @@ private struct CameraZoomDial: View {
                     context.fill(pointer, with: .color(selection))
                 }
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { gesture in
-                    guard canAdjust else { return }
-                    if dragStart == nil { dragStart = displayed; awaitingValue = nil; editing(true) }
-                    let next = ZoomDialScale.value(start: dragStart ?? displayed,
-                        translation: Double(gesture.translation.width), pointsPerOctave: Double(spacing),
-                        minimum: minimum, maximum: maximum)
-                    draft = next
-                    let now = ProcessInfo.processInfo.systemUptime
-                    // Draw every gesture update, but bound work sent to the camera queue.
-                    if now - lastSent >= 1.0 / 30 { lastSent = now; changed(next) }
-                }.onEnded { gesture in
-                    guard let start = dragStart else { return }
-                    let final = ZoomDialScale.value(start: start, translation: Double(gesture.translation.width),
-                        pointsPerOctave: Double(spacing), minimum: minimum, maximum: maximum)
-                    if canAdjust { draft = final; awaitingValue = final; changed(final) }
-                    dragStart = nil
-                    editing(false)
-                })
+                .gesture(DragGesture(minimumDistance: 0)
+                    .updating($dragging) { _, active, _ in active = true }
+                    .onChanged { gesture in
+                        guard acceptsDialInput else { return }
+                        let baseline = draft.start ?? displayed
+                        if draft.start == nil { editing(true) }
+                        let next = ZoomDialScale.value(start: baseline,
+                            translation: Double(gesture.translation.width), pointsPerOctave: Double(spacing),
+                            minimum: minimum, maximum: maximum)
+                        draft.drag(from: baseline, to: next)
+                        let now = ProcessInfo.processInfo.systemUptime
+                        // Draw every gesture update, but bound work sent to the camera queue.
+                        if now - lastSent >= ZoomDialScale.updateInterval { lastSent = now; changed(next) }
+                    }.onEnded { gesture in
+                        guard let start = draft.start, acceptsDialInput else { return }
+                        let final = ZoomDialScale.value(start: start, translation: Double(gesture.translation.width),
+                            pointsPerOctave: Double(spacing), minimum: minimum, maximum: maximum)
+                        draft.finish(at: final, camera: value)
+                        changed(final)
+                        editing(false)
+                    })
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(title + " fine zoom")
                 .accessibilityValue(String(format: "%.2f times", displayed))
                 .accessibilityHint(canAdjust ? "Drag left to zoom in, right to zoom out. Adjusts this lens only." : "Zoom unavailable on this lens")
                 .accessibilityAdjustableAction { direction in
-                    guard canAdjust else { return }
+                    guard acceptsDialInput else { return }
                     let multiplier: Double
                     switch direction {
                     case .increment: multiplier = pow(2, 0.05)
@@ -3047,7 +3360,8 @@ private struct CameraZoomDial: View {
                     @unknown default: return
                     }
                     let next = ZoomDialScale.clamped(displayed * multiplier, minimum: minimum, maximum: maximum)
-                    draft = next; awaitingValue = next; changed(next)
+                    draft.finish(at: next, camera: value)
+                    changed(next)
                     // Keep the dial open for VoiceOver; Done remains reachable.
                 }
             }.frame(height: 72).opacity(canAdjust ? 1 : 0.5)
@@ -3056,13 +3370,22 @@ private struct CameraZoomDial: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(background, in: RoundedRectangle(cornerRadius: 16))
         .overlay { RoundedRectangle(cornerRadius: 16).strokeBorder(.white.opacity(0.15), lineWidth: 0.5).allowsHitTesting(false) }
-        .onChange(of: value) { _, current in
-            if dragStart == nil && (awaitingValue == nil || abs(current - (awaitingValue ?? current)) < 0.001) {
-                draft = nil; awaitingValue = nil
+        .onChange(of: value) { _, current in draft.received(current) }
+        .onChange(of: dragging) { _, active in
+            if !active && draft.start != nil {
+                draft = ZoomDialDraft()
+                if acceptsDialInput { editing(false) }
             }
         }
-        .onChange(of: enabled) { _, active in
-            if !active { dragStart = nil; draft = nil; awaitingValue = nil; editing(false) }
+        .onChange(of: acceptsDialInput) { _, active in
+            if !active { draft = ZoomDialDraft() }
+        }
+        // The camera can clamp or reject a request. Give it a short time to
+        // report the final zoom, then always fall back to its actual value.
+        .task(id: draft.pending) {
+            guard let requested = draft.pending else { return }
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            if !Task.isCancelled { draft.expire(requested) }
         }
     }
 }

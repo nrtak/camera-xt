@@ -134,6 +134,7 @@ struct CapturedPhoto {
     var lensLabel: String?
     var details: CaptureDetails?
     var aspectRatio: PhotoAspectRatio = .full
+    var isDualPair = false
 
     func framed(aspect: PhotoAspectRatio) -> CapturedPhoto {
         var result = self
@@ -166,6 +167,7 @@ enum PhotoAspectRenderer {
                         companions.append(try autoreleasepool { try renderOne(companion, cancellation: cancellation) })
                     }
                     result.companions = companions
+                    result.isDualPair = photo.isDualPair
                     continuation.resume(returning: result)
                 } catch { continuation.resume(throwing: error) }
             }

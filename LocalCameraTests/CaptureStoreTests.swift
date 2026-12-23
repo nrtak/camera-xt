@@ -221,6 +221,223 @@ final class CaptureStoreTests: XCTestCase {
             aspect: .nan, scale: 0.38, position: .zero), .zero)
     }
 
+    func testFloatingLensSnapsOnlyAfterDraggingNearBothEdges() {
+        let area = CGRect(x: 15, y: 30, width: 400, height: 600)
+        let drag = FloatingLensPlacement.Motion.move(CGSize(width: 10, height: 10))
+        func placed(_ x: CGFloat, _ y: CGFloat) -> FloatingLensPlacement {
+            FloatingLensPlacement(area: area, aspect: 0.75, scale: 0.4, position: CGPoint(x: x, y: y))
+        }
+        XCTAssertEqual(placed(0.05, 0.05).snapCorner(after: drag), 0)
+        XCTAssertEqual(placed(0.95, 0.05).snapCorner(after: drag), 1)
+        XCTAssertEqual(placed(0.05, 0.95).snapCorner(after: drag), 2)
+        XCTAssertEqual(placed(0.95, 0.95).snapCorner(after: drag), 3)
+        XCTAssertNil(placed(0.5, 0.5).snapCorner(after: drag))
+        XCTAssertNil(placed(0.5, 0).snapCorner(after: drag))
+        XCTAssertNil(placed(0.95, 0.95).snapCorner(after: .pinch(1.1)))
+        XCTAssertNil(placed(0.95, 0.95).snapCorner(after: .handle(CGSize(width: 1, height: 2))))
+        XCTAssertNil(placed(0.95, 0.95).snapCorner(after: .move(.zero)))
+        let constrained = FloatingLensPlacement(area: CGRect(x: 0, y: 0, width: 150, height: 130),
+                                               aspect: 0.75, scale: 0.4, position: CGPoint(x: 0, y: 0.5))
+        XCTAssertNil(constrained.snapCorner(after: drag))
+    }
+
+    func testHorizonUsesNearestOrientationAndHidesWhenFlat() {
+        XCTAssertEqual(HorizonAngle.degrees(x: 0, y: -1), 0)
+        XCTAssertEqual(HorizonAngle.degrees(x: -1, y: 0.005), 0)
+        XCTAssertEqual(HorizonAngle.degrees(x: 1, y: 0), 0)
+        XCTAssertEqual(HorizonAngle.degrees(x: 0.1, y: -1), -5.5)
+        XCTAssertEqual(HorizonAngle.degrees(x: -0.1, y: -1), 5.5)
+        XCTAssertNil(HorizonAngle.degrees(x: 0.1, y: 0.1))
+        XCTAssertNil(HorizonAngle.degrees(x: 0.7, y: 0.7))
+        XCTAssertNil(HorizonAngle.degrees(x: .nan, y: 1))
+    }
+
+    func testZoomFeedbackRecognizesCrossingsAndIgnoresJitter() {
+        let stops = [0.5, 1, 2, 5, 8]
+        func crosses(_ old: Double, _ new: Double) -> Bool {
+            CameraChromePolicy.crossedStop(from: old, to: new, stops: stops)
+        }
+        XCTAssertTrue(crosses(1.9, 2.1))
+        XCTAssertTrue(crosses(5.2, 4.9))
+        XCTAssertTrue(crosses(7, 8))
+        XCTAssertTrue(crosses(0.7, 0.501))
+        XCTAssertFalse(crosses(1, 1.5))
+        XCTAssertFalse(crosses(1.999, 2.001))
+        XCTAssertFalse(crosses(.nan, 1))
+    }
+
+    func testRecordingEstimateProtectsReserveAndReflectsFormat() {
+        let quality = VideoQuality(width: 3840, fps: 30)
+        let bytes: Int64 = 4_000_000_000
+        XCTAssertNil(VideoStorageEstimate.minutes(bytes: nil, quality: quality))
+        XCTAssertNil(VideoStorageEstimate.minutes(bytes: bytes, quality: nil))
+        XCTAssertNil(VideoStorageEstimate.minutes(bytes: -1, quality: quality))
+        XCTAssertNil(VideoStorageEstimate.minutes(bytes: bytes, quality: VideoQuality(width: 3840, fps: 0)))
+        XCTAssertEqual(VideoStorageEstimate.minutes(bytes: VideoStorageEstimate.reserve, quality: quality), 0)
+        XCTAssertEqual(VideoStorageEstimate.minutes(bytes: bytes, quality: quality), 10)
+        XCTAssertEqual(VideoStorageEstimate.minutes(bytes: bytes, quality: VideoQuality(width: 3840, fps: 60)), 5)
+        XCTAssertEqual(VideoStorageEstimate.minutes(bytes: bytes, quality: VideoQuality(width: 1920, fps: 30)), 31)
+    }
+
+    func testDualConfirmationRequiresBothViewsAndPreservesWarnings() {
+        var main = photo(CaptureLensLabel.make(name: "Main", base: 1, factor: 1))
+        main.warning = PhotoSaveStatus.dualSuccess
+        XCTAssertEqual(PhotoSaveStatus.confirmation(for: main), "Saved")
+        main.warning = nil
+        main.companions = [main]
+        XCTAssertEqual(PhotoSaveStatus.confirmation(for: main), "Saved 2 photos")
+        main.companions = [photo(CaptureLensLabel.make(name: "Ultra Wide", base: 0.5, factor: 1))]
+        main.isDualPair = true
+        XCTAssertEqual(PhotoSaveStatus.confirmation(for: main), PhotoSaveStatus.dualSuccess)
+        main.warning = "Check recovery"
+        XCTAssertEqual(PhotoSaveStatus.confirmation(for: main), "Check recovery")
+    }
+
+    func testFloatingLensDragKeepsCanvasAndTracksFingerUntilEdge() {
+        let area = CGRect(x: 10, y: 22, width: 380, height: 500)
+        let start = FloatingLensPlacement(area: area, aspect: 0.75, scale: 0.38, position: CGPoint(x: 1, y: 0))
+        for step in 0...300 {
+            let d = CGFloat(step)
+            let moved = start.applying(.move(CGSize(width: -d, height: d)))
+            XCTAssertEqual(moved.frame.minX, max(area.minX, start.frame.minX - d), accuracy: 0.001)
+            XCTAssertEqual(moved.frame.minY, min(area.maxY - start.frame.height, area.minY + d), accuracy: 0.001)
+            XCTAssertEqual(moved.canvasSize, start.canvasSize)
+            XCTAssertEqual(moved.scale, start.scale)
+        }
+    }
+
+    func testFloatingResizeHandleTracksBothAxesAndKeepsOppositeCorner() {
+        let start = FloatingLensPlacement(area: CGRect(x: 10, y: 22, width: 400, height: 500),
+                                          aspect: 0.75, scale: 0.38, position: CGPoint(x: 0.4, y: 0.2))
+        let grown = start.applying(.handle(CGSize(width: 30, height: 40)))
+        XCTAssertEqual(grown.frame.minX, start.frame.minX, accuracy: 0.001)
+        XCTAssertEqual(grown.frame.minY, start.frame.minY, accuracy: 0.001)
+        XCTAssertEqual(grown.frame.maxX, start.frame.maxX + 30, accuracy: 0.001)
+        XCTAssertEqual(grown.frame.maxY, start.frame.maxY + 40, accuracy: 0.001)
+        XCTAssertGreaterThan(start.applying(.handle(CGSize(width: 0, height: 40))).frame.width, start.frame.width)
+        XCTAssertEqual(grown.canvasSize, start.canvasSize)
+        let restored = grown.applying(.handle(CGSize(width: -30, height: -40)))
+        XCTAssertEqual(restored.frame.width, start.frame.width, accuracy: 0.001)
+        XCTAssertEqual(restored.frame.minX, start.frame.minX, accuracy: 0.001)
+    }
+
+    func testFloatingResizeStartsFromVisibleSizeAfterRotation() {
+        let area = CGRect(x: 8, y: 16, width: 600, height: 210)
+        let start = FloatingLensPlacement(area: area, aspect: 1, scale: 0.62, position: CGPoint(x: 1, y: 1))
+        XCTAssertEqual(start.frame.width, 210, accuracy: 0.001)
+        let shrunk = start.applying(.pinch(0.95))
+        XCTAssertEqual(shrunk.frame.width, 199.5, accuracy: 0.001)
+        XCTAssertEqual(shrunk.frame.maxX, area.maxX, accuracy: 0.001)
+        XCTAssertEqual(shrunk.frame.maxY, area.maxY, accuracy: 0.001)
+        XCTAssertEqual(shrunk.canvasSize, start.canvasSize)
+        XCTAssertEqual(start.applying(.move(CGSize(width: -20, height: 0))).position.y, 1)
+        XCTAssertEqual(start.applying(.handle(CGSize(width: -5, height: -5))).frame.width, 205, accuracy: 0.001)
+    }
+
+    func testFloatingLensRejectsInvalidGesturesAndRespectsLimits() {
+        let start = FloatingLensPlacement(area: CGRect(x: 10, y: 12, width: 400, height: 500),
+                                          aspect: 0.75, scale: 0.38, position: CGPoint(x: 1, y: 1))
+        XCTAssertEqual(start.applying(.move(CGSize(width: CGFloat.nan, height: 2))).frame, start.frame)
+        XCTAssertEqual(start.applying(.pinch(.infinity)).frame, start.frame)
+        XCTAssertEqual(start.applying(.pinch(0)).frame, start.frame)
+        XCTAssertEqual(start.applying(.handle(CGSize(width: 0, height: CGFloat.nan))).frame, start.frame)
+        let grown = start.applying(.handle(CGSize(width: 900, height: 900)))
+        XCTAssertEqual(grown.frame.size, start.canvasSize)
+        XCTAssertEqual(grown.frame.maxX, start.area.maxX, accuracy: 0.001)
+        XCTAssertEqual(grown.frame.maxY, start.area.maxY, accuracy: 0.001)
+        XCTAssertEqual(grown.applying(.pinch(0.01)).frame.width, 120, accuracy: 0.001)
+    }
+
+    func testFloatingPinchRetainsDragWhenFingerCountChanges() {
+        typealias Motion = FloatingLensPlacement.Motion
+        let start = FloatingLensPlacement(area: CGRect(x: 6, y: 12, width: 380, height: 500),
+                                          aspect: 0.75, scale: 0.38, position: CGPoint(x: 1, y: 0))
+        let offset = CGSize(width: -90, height: 80)
+        let drag = Motion.combined(previous: nil, translation: offset, magnification: nil)
+        let moved = start.applying(drag)
+        let touch = Motion.combined(previous: drag, translation: .zero, magnification: 1)
+        XCTAssertEqual(start.applying(touch).frame, moved.frame)
+        let pinch = Motion.combined(previous: touch, translation: nil, magnification: 1.2)
+        XCTAssertEqual(start.applying(pinch).frame, moved.applying(.pinch(1.2)).frame)
+        let lift = Motion.combined(previous: pinch, translation: .zero, magnification: nil)
+        XCTAssertEqual(lift, pinch)
+        XCTAssertEqual(Motion.combined(previous: nil, translation: offset, magnification: 1.2), .pinch(1.2))
+    }
+
+    func testFloatingResizeCyclesOnlyThroughDistinctVisibleSizes() throws {
+        for (width, height, ratio) in [(600.0, 210.0, 1.0), (560.0, 100.0, 16.0 / 9.0),
+                                       (480.0, 190.0, 4.0 / 3.0), (380.0, 500.0, 0.75)] {
+            var lens = FloatingLensPlacement(area: CGRect(x: 8, y: 12, width: width, height: height),
+                                             aspect: CGFloat(ratio), scale: 0.38, position: CGPoint(x: 1, y: 1))
+            for _ in 0..<8 {
+                let next = try XCTUnwrap(lens.nextPreset)
+                let resized = FloatingLensPlacement(area: lens.area, aspect: lens.aspect,
+                                                     scale: next, position: lens.position)
+                XCTAssertGreaterThanOrEqual(abs(lens.frame.width - resized.frame.width), 1)
+                XCTAssertEqual(resized.frame.maxX, lens.area.maxX, accuracy: 0.001)
+                XCTAssertEqual(resized.frame.maxY, lens.area.maxY, accuracy: 0.001)
+                lens = resized
+            }
+        }
+        let fixed = FloatingLensPlacement(area: CGRect(x: 0, y: 0, width: 600, height: 150),
+                                          aspect: 1, scale: 0.50, position: .zero)
+        XCTAssertNil(fixed.nextPreset)
+    }
+
+    func testPinchUsesTheActiveLensLimitsAndRejectsFixedCameras() {
+        var pinch = CameraPinch()
+        let fixed = CameraZoom(deviceID: "fixed")
+        XCTAssertNil(pinch.update(camera: fixed, index: nil, scale: 2, now: 0))
+        let wide = CameraZoom(deviceID: "wide", value: 1, minimum: 0.5, maximum: 4)
+        XCTAssertNil(pinch.update(camera: wide, index: 1, scale: 2, now: .nan))
+        XCTAssertNil(pinch.initial)
+        XCTAssertEqual(pinch.update(camera: wide, index: 1, scale: 0.1, now: 1), 0.5)
+        XCTAssertEqual(pinch.update(camera: wide, index: 1, scale: .greatestFiniteMagnitude, now: 2), 4)
+        XCTAssertEqual(pinch.update(camera: wide, index: 1, scale: 1.25, now: 2, final: true), 1.25)
+    }
+
+    func testInterruptedPinchResetsLensBaselineAndIgnoresLateEnd() {
+        let main = CameraZoom(deviceID: "main", value: 2, minimum: 1, maximum: 8)
+        let wide = CameraZoom(deviceID: "wide", value: 0.5, minimum: 0.5, maximum: 2)
+        var pinch = CameraPinch()
+        XCTAssertEqual(pinch.update(camera: main, index: 0, scale: 1.5, now: 1), 3)
+        XCTAssertNil(pinch.update(camera: wide, index: 1, scale: 2, now: 2))
+        XCTAssertNil(pinch.update(camera: wide, index: 0, scale: 2, now: 2, final: true))
+        pinch.reset()
+        XCTAssertNil(pinch.update(camera: main, index: 0, scale: 2, now: 2, final: true))
+        XCTAssertEqual(pinch.update(camera: wide, index: 1, scale: 2, now: 2), 1)
+        XCTAssertNil(pinch.update(camera: wide, index: 1, scale: 2.5, now: 2.001))
+        XCTAssertEqual(pinch.update(camera: wide, index: 1, scale: 3, now: 2.002, final: true), 1.5)
+        pinch.reset()
+        let current = CameraZoom(deviceID: "wide", value: 1.5, minimum: 0.5, maximum: 2)
+        XCTAssertEqual(pinch.update(camera: current, index: 1, scale: 0.5, now: 2.003), 0.75)
+    }
+
+    func testZoomDialFollowsCameraAfterMatchingReleaseAndLateReports() {
+        var dial = ZoomDialDraft()
+        dial.drag(from: 1, to: 2)
+        dial.received(2)
+        XCTAssertEqual(dial.start, 1)
+        dial.finish(at: 2, camera: 2)
+        XCTAssertNil(dial.value)
+        dial.received(2.4)
+        XCTAssertNil(dial.value)
+
+        dial.finish(at: 3, camera: 2.4)
+        dial.received(2.6)
+        XCTAssertEqual(dial.pending, 3)
+        dial.received(3.0001)
+        XCTAssertNil(dial.value)
+        dial.finish(at: 4, camera: 3)
+        dial.expire(3)
+        XCTAssertEqual(dial.pending, 4)
+        dial.expire(4)
+        XCTAssertNil(dial.value)
+        dial.drag(from: 3, to: 4)
+        dial.expire(4)
+        XCTAssertEqual(dial.value, 4)
+    }
+
     func testObscuredRailWithNoRoomIsHidden() {
         let rail = CGRect(x: 100, y: 10, width: 52, height: 44)
         XCTAssertEqual(PreviewGeometry.avoidingOverlay(rail: rail, overlay: rail), .zero)
@@ -318,6 +535,44 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertTrue(PreviewGeometry.editorFits(bounds: CGRect(x: 0, y: 0, width: 390, height: 760), topInset: 60, bottomInset: 150, height: 112))
         XCTAssertFalse(PreviewGeometry.editorFits(bounds: .zero, topInset: 0, bottomInset: 0, height: 112))
         XCTAssertFalse(PreviewGeometry.editorFits(bounds: landscapePanel, topInset: 60, bottomInset: 158, height: .nan))
+    }
+
+    func testFloatingCameraAndLensControlsExcludeFocusIndependently() {
+        let bounds = CGRect(x: 0, y: 0, width: 390, height: 520)
+        let controls = CGRect(x: 6, y: 470, width: 378, height: 44)
+        let inset = PreviewGeometry.companionFrame(in: bounds, aspect: 0.75, scale: 0.4,
+                                                   position: CGPoint(x: 1, y: 0))
+        func accepts(_ point: CGPoint, companion: CGRect) -> Bool {
+            PreviewGeometry.acceptsFocus(at: point, bounds: bounds, controlStripHeight: 0,
+                                         exclusionRects: [controls, companion])
+        }
+        let behind = CGPoint(x: inset.midX, y: inset.midY)
+        XCTAssertFalse(accepts(behind, companion: inset))
+        XCTAssertFalse(accepts(CGPoint(x: controls.midX, y: controls.midY), companion: inset))
+        XCTAssertTrue(accepts(CGPoint(x: 40, y: inset.midY), companion: inset))
+        XCTAssertTrue(accepts(behind, companion: .zero))
+    }
+
+    @MainActor func testFocusTogglesLeaveOtherGesturesAlone() {
+        let coordinator = CameraPreview.Coordinator(engine: CaptureSessionManager()) { _, _ in }
+        let view = UIView()
+        let tap = UITapGestureRecognizer()
+        let hold = UILongPressGestureRecognizer()
+        let pinch = UIPinchGestureRecognizer()
+        view.addGestureRecognizer(tap)
+        view.addGestureRecognizer(hold)
+        view.addGestureRecognizer(pinch)
+        coordinator.focusTap = tap
+        coordinator.focusHold = hold
+        coordinator.allowsFocus = false
+        XCTAssertFalse(tap.isEnabled)
+        XCTAssertFalse(hold.isEnabled)
+        XCTAssertTrue(pinch.isEnabled)
+        pinch.isEnabled = false
+        coordinator.allowsFocus = true
+        XCTAssertTrue(tap.isEnabled)
+        XCTAssertTrue(hold.isEnabled)
+        XCTAssertFalse(pinch.isEnabled)
     }
 
     @MainActor func testExposureTapReachesCallbackWithoutAutofocusFeedback() {
@@ -1580,7 +1835,13 @@ final class CaptureStoreTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set(true, forKey: CameraLaunchPreferences.policyKey)
         defaults.set("Night", forKey: "camera.testStyle")
+        defaults.set(0.52, forKey: "camera.dualScale")
+        defaults.set(0.17, forKey: "camera.dualPositionX")
+        defaults.set(0.81, forKey: "camera.dualPositionY")
         CameraLaunchPreferences.prepare(defaults)
+        XCTAssertEqual(defaults.double(forKey: "camera.dualScale"), 0.52)
+        XCTAssertEqual(defaults.double(forKey: "camera.dualPositionX"), 0.17)
+        XCTAssertEqual(defaults.double(forKey: "camera.dualPositionY"), 0.81)
         XCTAssertEqual(defaults.string(forKey: "camera.testStyle"), "Night")
     }
     func testManualControlsRoundTripIncludesFlash() throws {
@@ -1785,6 +2046,34 @@ final class CaptureStoreTests: XCTestCase {
     private func photo(_ label: String = "Main", bytes: [UInt8] = [1, 2, 3]) -> CapturedPhoto {
         CapturedPhoto(data: Data(bytes), dimensions: CMVideoDimensions(width: 4032, height: 3024), lensLabel: label)
     }
+    @MainActor
+    func testDualSaveConfirmationOnlyAfterSuccessfulRetry() async throws {
+        struct TestSaver: PhotoSaving {
+            var fail: Bool
+            func save(_ photo: CapturedPhoto) async throws {
+                if fail { throw PhotoLibrarySaver.SaveError.denied }
+            }
+            func saveVideo(_ url: URL) async throws { throw PhotoLibrarySaver.SaveError.denied }
+        }
+        let store = CaptureStore(root: root)
+        var pair = photo()
+        pair.companions = [photo("Ultra Wide")]
+        pair.isDualPair = true
+        try await store.stage(pair)
+        for fail in [true, false] {
+            let model = CameraViewModel(saver: TestSaver(fail: fail), store: store)
+            for _ in 0..<200 {
+                if !model.restoring { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertEqual(model.pendingPhoto?.isDualPair, true)
+            XCTAssertNotEqual(model.message, PhotoSaveStatus.dualSuccess)
+            await model.retrySave(confirmPossibleDuplicate: true)
+            XCTAssertEqual(model.message == PhotoSaveStatus.dualSuccess, !fail)
+            XCTAssertEqual(model.pendingPhoto != nil, fail)
+        }
+    }
+
     func testPairedCaptureSurvivesStoreRecreation() async throws {
         var first = photo()
         first.companions = [photo("Ultra Wide", bytes: [4, 5, 6])]

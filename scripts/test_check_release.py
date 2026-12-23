@@ -33,6 +33,14 @@ class ReleaseArchiveTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             check_export(self.ipa, "com.cameraxt.app")
 
+    def test_missing_recording_time_display_reason(self):
+        disk = next(row for row in self.manifest["NSPrivacyAccessedAPITypes"]
+                    if row["NSPrivacyAccessedAPIType"].endswith("DiskSpace"))
+        disk["NSPrivacyAccessedAPITypeReasons"] = ["E174.1"]
+        self.package()
+        with self.assertRaisesRegex(ValueError, "85F4.1"):
+            check_export(self.ipa, "com.cameraxt.app")
+
     def test_missing_elapsed_time_reason(self):
         entries = self.manifest["NSPrivacyAccessedAPITypes"]
         entries[:] = [row for row in entries if not row["NSPrivacyAccessedAPIType"].endswith("SystemBootTime")]

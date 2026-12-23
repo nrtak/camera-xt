@@ -1,7 +1,70 @@
 import AVFoundation
+import CoreMotion
 import SwiftUI
 import UIKit
 import ImageIO
+
+enum HorizonAngle {
+    // Gravity is reported in device axes. Fold to the nearest quarter turn
+    // so portrait and both landscape orientations share the same level.
+    static func degrees(x: Double, y: Double) -> Double? {
+        guard x.isFinite, y.isFinite, hypot(x, y) >= 0.35 else { return nil }
+        let roll = (atan2(-x, -y) * 180 / Double.pi).remainder(dividingBy: 90)
+        guard abs(roll) <= 20 else { return nil }
+        return abs(roll) <= 1 ? 0 : (roll * 2).rounded() / 2
+    }
+}
+
+struct HorizonGuide: View {
+    @State private var roll: Double?
+
+    var body: some View {
+        ZStack {
+            if let roll {
+                HStack(spacing: 64) {
+                    Capsule().frame(width: 18, height: 2)
+                    Capsule().frame(width: 18, height: 2)
+                }
+                Capsule().frame(width: 58, height: 2).rotationEffect(.degrees(roll))
+            }
+        }
+        .foregroundStyle(roll == 0 ? CameraAppearance.selection : Color.white)
+        .shadow(color: .black, radius: 1)
+        .allowsHitTesting(false).accessibilityHidden(true)
+        .task { @MainActor in
+            roll = nil
+            let motion = CMMotionManager()
+            guard motion.isDeviceMotionAvailable else { return }
+            defer { motion.stopDeviceMotionUpdates() }
+            let info = ProcessInfo.processInfo
+            var nextPowerCheck: TimeInterval = 0
+            var interval = 0.08
+            while !Task.isCancelled {
+                let now = info.systemUptime
+                if now >= nextPowerCheck {
+                    let thermal = info.thermalState
+                    if thermal == .serious || thermal == .critical {
+                        // A brief heat spike can pass between camera meter updates.
+                        // Resume here even if SwiftUI never remounts the guide.
+                        if motion.isDeviceMotionActive { motion.stopDeviceMotionUpdates() }
+                        if roll != nil { roll = nil }
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        continue
+                    }
+                    interval = thermal == .nominal && !info.isLowPowerModeEnabled ? 0.08 : 0.2
+                    if motion.deviceMotionUpdateInterval != interval {
+                        motion.deviceMotionUpdateInterval = interval
+                    }
+                    if !motion.isDeviceMotionActive { motion.startDeviceMotionUpdates() }
+                    nextPowerCheck = now + 1
+                }
+                let next = motion.deviceMotion.flatMap { HorizonAngle.degrees(x: $0.gravity.x, y: $0.gravity.y) }
+                if next != roll { roll = next }
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+            }
+        }
+    }
+}
 
 struct CameraPreview: UIViewRepresentable {
     let engine: CaptureSessionManager
@@ -61,12 +124,17 @@ struct CameraPreview: UIViewRepresentable {
             focusMarker?.removeFromSuperview()
             focusMarker = nil
         }
+        private var frameDeliveryPending = false
         private func publishImageFrame(_ frame: CGRect) {
             let valid = PreviewGeometry.isValid(frame) ? frame : .zero
             guard visibleImageFrame != valid else { return }
             visibleImageFrame = valid
+            // Layout can run more than once per turn during a lens swap or rotation.
+            guard !frameDeliveryPending else { return }
+            frameDeliveryPending = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.frameDeliveryPending = false
                 self.imageFrameChanged?(self.visibleImageFrame)
             }
         }
@@ -74,7 +142,9 @@ struct CameraPreview: UIViewRepresentable {
             // Fit the selected composition, rather than cropping an already-small
             // full-frame preview. This lets 16:9 use the tall display honestly.
             CATransaction.begin()
+            // The mask, grid and guides must follow the image in the same frame.
             CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
             let localBounds = CGRect(origin: .zero, size: bounds.size)
             previewLayer.setAffineTransform(.identity)
             if previewLayer.bounds != localBounds { previewLayer.bounds = localBounds }
@@ -83,7 +153,6 @@ struct CameraPreview: UIViewRepresentable {
             var displayed = PreviewGeometry.fittedFrame(size: crop.size, bounds: bounds)
             guard PreviewGeometry.isValid(crop), PreviewGeometry.isValid(displayed) else {
                 previewLayer.isHidden = true
-                CATransaction.commit()
                 grid.path = nil; guide.frame = .zero; gridFrame = .null
                 clearFocusMarker(); publishImageFrame(.zero)
                 return
@@ -104,7 +173,6 @@ struct CameraPreview: UIViewRepresentable {
                 imageMask.path = UIBezierPath(rect: crop).cgPath
                 previewLayer.mask = imageMask
             }
-            CATransaction.commit()
             if grid.superlayer == nil { layer.addSublayer(grid) }
             if guide.superview == nil { guide.isUserInteractionEnabled = false; guide.contentMode = .scaleAspectFit; addSubview(guide) }
             let frame = previewLayer.convert(crop, to: layer)
@@ -131,9 +199,17 @@ struct CameraPreview: UIViewRepresentable {
             grid.lineWidth = 0.5
         }
     }
-    final class Coordinator: NSObject {
+    @MainActor final class Coordinator: NSObject {
         let engine: CaptureSessionManager
-        var allowsFocus = true
+        weak var focusTap: UITapGestureRecognizer?
+        weak var focusHold: UILongPressGestureRecognizer?
+        var allowsFocus = true {
+            didSet {
+                guard oldValue != allowsFocus else { return }
+                focusTap?.isEnabled = allowsFocus
+                focusHold?.isEnabled = allowsFocus
+            }
+        }
         var showsFocusFeedback = true
         var onFocus: (CGPoint, Bool) -> Void
         var exposureOnly = false
@@ -207,6 +283,8 @@ struct CameraPreview: UIViewRepresentable {
         view.previewLayer.videoGravity = fillView ? .resizeAspectFill : .resizeAspect
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap(_:)))
         let hold = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.hold(_:)))
+        context.coordinator.focusTap = tap
+        context.coordinator.focusHold = hold
         tap.require(toFail: hold)
         view.addGestureRecognizer(tap); view.addGestureRecognizer(hold)
         engine.attachPreview(view.previewLayer, secondary: secondary)
@@ -220,7 +298,6 @@ struct CameraPreview: UIViewRepresentable {
         if view.previewLayer.videoGravity != gravity { view.previewLayer.videoGravity = gravity }
         context.coordinator.onFocus = onFocus
         context.coordinator.allowsFocus = allowsFocus
-        view.gestureRecognizers?.forEach { $0.isEnabled = allowsFocus }
         view.imageFrameChanged = onImageFrame
         context.coordinator.showsFocusFeedback = showsFocusFeedback
         context.coordinator.exposureOnly = exposureOnly
@@ -373,7 +450,134 @@ enum PreviewGeometry {
     }
 }
 
+// Use the actual displayed size as the gesture baseline. The saved scale can
+// be larger than fits on screen after rotation, or smaller than the minimum.
+struct FloatingLensPlacement {
+    let area: CGRect
+    let aspect: CGFloat
+    let scale: CGFloat
+    let position: CGPoint
+
+    enum Motion: Equatable {
+        case move(CGSize)
+        case pinch(CGFloat, after: CGSize = .zero)
+        case handle(CGSize)
+
+        // Once a pinch starts, keep the drag that preceded it. Adding or
+        // lifting a finger can change the drag recognizer's reported center.
+        static func combined(previous: Motion?, translation: CGSize?, magnification: CGFloat?) -> Motion {
+            if case let .pinch(last, offset)? = previous {
+                return .pinch(magnification ?? last, after: offset)
+            }
+            if let magnification {
+                if case let .move(offset)? = previous {
+                    return .pinch(magnification, after: offset)
+                }
+                return .pinch(magnification)
+            }
+            if let translation { return .move(translation) }
+            return previous ?? .move(.zero)
+        }
+    }
+
+    var frame: CGRect {
+        PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: scale, position: position)
+    }
+
+    // Only attract a drag near BOTH edges. Limit the radius on tiny layouts
+    // so the middle remains a free drop target even after rotation.
+    func snapCorner(after motion: Motion) -> Int? {
+        let delta: CGSize
+        switch motion {
+        case .move(let offset), .pinch(_, let offset): delta = offset
+        case .handle: return nil
+        }
+        let rect = frame
+        guard delta != .zero, delta.width.isFinite, delta.height.isFinite,
+              PreviewGeometry.isValid(rect) else { return nil }
+        func edge(_ distance: CGFloat, travel: CGFloat) -> Int? {
+            guard travel > 1 else { return nil }
+            let radius = min(24, travel * 0.20)
+            if distance <= radius { return 0 }
+            if travel - distance <= radius { return 1 }
+            return nil
+        }
+        guard let x = edge(rect.minX - area.minX, travel: area.width - rect.width),
+              let y = edge(rect.minY - area.minY, travel: area.height - rect.height) else { return nil }
+        return x + 2 * y
+    }
+
+    // Keep the camera layer at its largest usable size throughout the gesture.
+    var canvasSize: CGSize {
+        PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: 0.62, position: .zero).size
+    }
+
+    // Compare actual widths, since several presets may hit the same height limit.
+    var nextPreset: CGFloat? {
+        let current = frame
+        guard PreviewGeometry.isValid(current) else { return nil }
+        var smaller: CGFloat?
+        for candidate: CGFloat in [0.32, 0.50, 0.62] {
+            let width = PreviewGeometry.companionFrame(in: area, aspect: aspect,
+                scale: candidate, position: position).width
+            if width >= current.width + 1 { return candidate }
+            if width <= current.width - 1, smaller == nil { smaller = candidate }
+        }
+        if let smaller { return smaller }
+        let minimum = PreviewGeometry.companionFrame(in: area, aspect: aspect, scale: 0.30, position: position)
+        return minimum.width <= current.width - 1 ? 0.30 : nil
+    }
+
+    func applying(_ motion: Motion) -> FloatingLensPlacement {
+        let start = frame
+        guard PreviewGeometry.isValid(start) else { return self }
+        var desiredWidth = start.width
+        var origin = start.origin
+        switch motion {
+        case .move(let delta):
+            guard delta.width.isFinite, delta.height.isFinite else { return self }
+            origin.x += delta.width
+            origin.y += delta.height
+        case .pinch(let factor, let offset):
+            guard factor.isFinite, factor > 0, offset.width.isFinite, offset.height.isFinite else { return self }
+            if offset != .zero {
+                return applying(.move(offset)).applying(.pinch(factor))
+            }
+            desiredWidth *= factor
+        case .handle(let delta):
+            guard delta.width.isFinite, delta.height.isFinite else { return self }
+            // Project the drag onto the diagonal so either axis can resize.
+            desiredWidth += (delta.width * aspect + delta.height) * aspect / (1 + aspect * aspect)
+        }
+        guard desiredWidth.isFinite, origin.x.isFinite, origin.y.isFinite else { return self }
+        let resized = PreviewGeometry.companionFrame(in: area, aspect: aspect,
+            scale: desiredWidth / area.width, position: position)
+        guard PreviewGeometry.isValid(resized) else { return self }
+        let changed = abs(resized.width - start.width) > 0.0001
+        let nextScale = changed ? min(0.62, max(0.30, resized.width / area.width)) : scale
+        if case .pinch = motion {
+            // Preserve the selected corner, including at the size limits.
+            return FloatingLensPlacement(area: area, aspect: aspect, scale: nextScale, position: position)
+        }
+        // The handle keeps the opposite corner fixed until an edge is reached.
+        func fraction(_ offset: CGFloat, travel: CGFloat, fallback: CGFloat) -> CGFloat {
+            travel > 0.0001 ? min(1, max(0, offset / travel)) : fallback
+        }
+        let next = CGPoint(x: fraction(origin.x - area.minX, travel: area.width - resized.width, fallback: position.x),
+                           y: fraction(origin.y - area.minY, travel: area.height - resized.height, fallback: position.y))
+        return FloatingLensPlacement(area: area, aspect: aspect, scale: nextScale, position: next)
+    }
+}
+
 enum CameraChromePolicy {
+    static func crossedStop(from old: Double, to new: Double, stops: [Double]) -> Bool {
+        guard old.isFinite, new.isFinite, old > 0, new > 0 else { return false }
+        return stops.contains { stop in
+            (old < stop - 0.005 && new >= stop - 0.005) ||
+            (old > stop + 0.005 && new <= stop + 0.005)
+        }
+    }
+
     static func pinsEssentials(height: CGFloat, count: Int) -> Bool {
         guard height.isFinite, count > 0 else { return false }
         let pinnedHeight = CGFloat(count) * 44 + CGFloat(count - 1) * 4
@@ -399,8 +603,65 @@ enum CameraChromePolicy {
     }
 }
 
+// A pinch belongs to one physical lens for its entire lifetime.
+struct CameraPinch {
+    private(set) var initial: CameraZoom?
+    private(set) var index: Int?
+    private var lastSent: TimeInterval = 0
+
+    mutating func reset() {
+        self = CameraPinch()
+    }
+
+    mutating func update(camera: CameraZoom, index: Int?, scale: CGFloat, now: TimeInterval,
+                         final: Bool = false) -> Double? {
+        guard !camera.deviceID.isEmpty, camera.value.isFinite, camera.value > 0,
+              camera.minimum.isFinite, camera.maximum.isFinite,
+              camera.minimum > 0, camera.maximum > camera.minimum,
+              scale.isFinite, scale > 0, now.isFinite else { return nil }
+        if let initial {
+            guard initial.deviceID == camera.deviceID, self.index == index,
+                  final || now - lastSent >= ZoomDialScale.updateInterval else { return nil }
+        } else {
+            guard !final else { return nil }
+            initial = camera
+            self.index = index
+        }
+        lastSent = now
+        return initial.map { min(camera.maximum, max(camera.minimum, $0.value * Double(scale))) }
+    }
+}
+
+// A dial request can finish without another camera callback (e.g. at a limit).
+struct ZoomDialDraft {
+    private(set) var start: Double?
+    private(set) var value: Double?
+    var pending: Double? { start == nil ? value : nil }
+
+    mutating func drag(from baseline: Double, to next: Double) {
+        if start == nil { start = baseline }
+        value = next
+    }
+
+    mutating func finish(at target: Double, camera: Double) {
+        start = nil
+        value = target
+        received(camera)
+    }
+
+    mutating func received(_ camera: Double) {
+        if let pending, abs(pending - camera) < 0.001 { value = nil }
+    }
+
+    mutating func expire(_ requested: Double) {
+        if pending == requested { value = nil }
+    }
+}
+
 /// Logarithmic spacing gives the same gesture distance to 1–2× and 2–4×.
 enum ZoomDialScale {
+    static let updateInterval: TimeInterval = 1.0 / 30
+
     static func clamped(_ value: Double, minimum: Double, maximum: Double) -> Double {
         guard minimum.isFinite, maximum.isFinite, minimum > 0, maximum >= minimum else { return 1 }
         guard value.isFinite else { return minimum }

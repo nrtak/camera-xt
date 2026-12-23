@@ -235,6 +235,38 @@ enum CapturePreviewDecoder {
     }
 }
 
+enum PhotoSaveStatus {
+    static let dualSuccess = "Both photos saved"
+
+    // Only called after Photos commits the entire transaction. Legacy recovery
+    // records may carry a success string from before the save took place.
+    static func confirmation(for photo: CapturedPhoto) -> String {
+        if let warning = photo.warning, warning != dualSuccess { return warning }
+        if photo.companions.count == 1 && (photo.isDualPair || photo.warning == dualSuccess) {
+            return dualSuccess
+        }
+        return photo.companions.isEmpty ? "Saved" : "Saved \(1 + photo.companions.count) photos"
+    }
+}
+
+enum VideoStorageEstimate {
+    static let reserve: Int64 = 500_000_000
+
+    // A planning estimate only. Codec and scene change the actual bitrate.
+    static func minutes(bytes: Int64?, quality: VideoQuality?) -> Int? {
+        guard let bytes, bytes >= reserve, let quality, quality.fps > 0 else { return nil }
+        let bytesAt30: Double
+        switch quality.width {
+        case 1280: bytesAt30 = 60_000_000
+        case 1920: bytesAt30 = 110_000_000
+        case 3840: bytesAt30 = 350_000_000
+        default: return nil
+        }
+        let perMinute = bytesAt30 * max(1, Double(quality.fps) / 30)
+        return Int(Double(bytes - reserve) / perMinute)
+    }
+}
+
 @MainActor
 final class CameraViewModel: ObservableObject {
     private var settingsObservation: AnyCancellable?
@@ -353,7 +385,11 @@ final class CameraViewModel: ObservableObject {
     @Published private(set) var restoring = true
     @Published private(set) var recent: CaptureStore.Record?
     @Published private(set) var recordingStarted: Date?
-    @Published private(set) var lowStorage = false
+    @Published private(set) var availableStorage: Int64?
+    var lowStorage: Bool { availableStorage.map { $0 < VideoStorageEstimate.reserve } ?? false }
+    var remainingVideoMinutes: Int? {
+        VideoStorageEstimate.minutes(bytes: availableStorage, quality: camera.videoQuality)
+    }
     @Published private(set) var recoveryProtected = false
     @Published private(set) var saveNeedsConfirmation = false
     @Published var haptics = UserDefaults.standard.bool(forKey: "camera.haptics") {
@@ -410,7 +446,7 @@ final class CameraViewModel: ObservableObject {
         }
     }
     nonisolated static func isBriefStatus(_ message: String) -> Bool {
-        if ["Saved", "Video saved", "Both photos saved", "Depth capture ready", "Eye focus ready",
+        if ["Saved", "Video saved", PhotoSaveStatus.dualSuccess, "Depth capture ready", "Eye focus ready",
             "Ready to aim and shoot", "Unsaved capture discarded.", "Panorama saved.", "Both panoramas saved."].contains(message) { return true }
         let words = message.split(separator: " ")
         return words.count == 3 && words[0] == "Saved" && Int(words[1]).map { $0 > 0 } == true && words[2] == "photos"
@@ -625,9 +661,11 @@ final class CameraViewModel: ObservableObject {
         didSet { if captureStyle != oldValue { modeAdvice = nil } }
     }
     @Published private(set) var configuring = false
+    private(set) var switchingLens = false
     private var configurationRevision = 0
 
-    private func beginConfiguration() -> Int {
+    private func beginConfiguration(switchingLens: Bool = false) -> Int {
+        self.switchingLens = switchingLens
         deferredActions.cancel()
         configurationRevision &+= 1
         configuring = true
@@ -645,7 +683,7 @@ final class CameraViewModel: ObservableObject {
         }
         if enabled && burstEnabled { burstEnabled = false; clearModeAdvice() }
         engine.setDualEnabled(enabled, mode: enabled && captureStyle == "Night" ? .detail : nil,
-                              revision: beginConfiguration())
+                              revision: beginConfiguration(switchingLens: true))
     }
     func setDualMode(_ mode: DualShotMode) {
         guard canConfigure, camera.dualEnabled, mode != camera.dualMode else { return }
@@ -1015,6 +1053,7 @@ final class CameraViewModel: ObservableObject {
             videoWidth = quality.width
             videoFPS = quality.fps
         }
+        switchingLens = false
         configuring = false
         mode = snapshot.videoMode ? .video : .photo
         if preparingMode != nil {
@@ -1111,7 +1150,7 @@ final class CameraViewModel: ObservableObject {
     private func refreshStorage() async {
         let bytes = await store.availableBytes()
         guard active, !Task.isCancelled else { return }
-        lowStorage = bytes.map { $0 < 500_000_000 } ?? false
+        if availableStorage != bytes { availableStorage = bytes }
         if lowStorage && camera.recording && (bytes ?? .max) < 150_000_000 {
             engine.stopRecording()
             message = "Recording stopped to protect the remaining storage."
@@ -1141,7 +1180,7 @@ final class CameraViewModel: ObservableObject {
             lastRearLensID = lens.id
             UserDefaults.standard.set(lens.id, forKey: "camera.preferredRearLens")
         }
-        engine.select(lens.id, zoom: zoom, revision: beginConfiguration())
+        engine.select(lens.id, zoom: zoom, revision: beginConfiguration(switchingLens: lens.id != camera.selectedID))
     }
 
     var cameraArrangement: CameraArrangement {
@@ -1172,7 +1211,7 @@ final class CameraViewModel: ObservableObject {
         guard let target = candidates.first(where: { $0.id == lastRearLensID })
                 ?? candidates.first(where: { $0.name == "Wide" }) ?? candidates.first else { return }
         if camera.dualEnabled {
-            engine.setDualEnabled(false, singleLensID: target.id, revision: beginConfiguration())
+            engine.setDualEnabled(false, singleLensID: target.id, revision: beginConfiguration(switchingLens: true))
         } else {
             select(target)
         }
@@ -1713,7 +1752,7 @@ final class CameraViewModel: ObservableObject {
                 thumbnail = await CapturePreviewDecoder.thumbnail(rendered.data)
                 try await store.beginSave()
                 try await saver.save(rendered)
-                savedMessage = rendered.warning ?? (rendered.companions.isEmpty ? "Saved" : "Saved \(1 + rendered.companions.count) photos")
+                savedMessage = PhotoSaveStatus.confirmation(for: rendered)
             } else { return }
             let lastSaveMilliseconds = Int((ProcessInfo.processInfo.systemUptime - saveStarted) * 1000)
             CameraDiagnostics.shared.record(.saved, value: lastSaveMilliseconds)
@@ -1745,7 +1784,9 @@ final class CameraViewModel: ObservableObject {
             }
             recoveryProtected = false
             if haptics { UINotificationFeedbackGenerator().notificationOccurred(.success) }
-            if UIAccessibility.isVoiceOverRunning { UIAccessibility.post(notification: .announcement, argument: "Saved to Photos") }
+            if UIAccessibility.isVoiceOverRunning {
+                UIAccessibility.post(notification: .announcement, argument: message == "Saved" ? "Saved to Photos" : (message ?? savedMessage))
+            }
         } catch {
             CameraDiagnostics.shared.record(.saveFailed, value: (error as NSError).code)
             message = "Not saved to Photos. A recovery copy is on this iPhone. \(error.localizedDescription)"

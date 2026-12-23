@@ -1035,6 +1035,15 @@ final class CaptureSessionManager {
             defer { CameraDiagnostics.shared.record(.transitionFinished, value: Int((ProcessInfo.processInfo.systemUptime - transitionStarted) * 1000), configuration: self.diagnosticConfiguration) }
             self.disableAnalysis()
             self.disableEyeFocus()
+            // Changing shot style rebuilds both inputs. Preserve physical factors
+            // by device so Ultra Wide does not get its display multiplier twice.
+            var previousZooms: [String: Double] = [:]
+            if enabled && self.snapshot.dualEnabled {
+                for input in self.dual.inputs {
+                    previousZooms[input.device.uniqueID] = Double(input.device.videoZoomFactor)
+                }
+            }
+            self.zoomRequests.removeAll()
             self.activeSession.stopRunning()
             self.disconnectPreviews()
             let previousSingleInput = self.input
@@ -1043,7 +1052,7 @@ final class CaptureSessionManager {
                     self.suspendSingleCamera()
                     self.dual.reset()
                     let selectedMode = mode ?? self.snapshot.dualMode
-                    try self.dual.configure(mode: selectedMode, lenses: self.snapshot.lenses)
+                    try self.dual.configure(mode: selectedMode, lenses: self.snapshot.lenses, previousZooms: previousZooms)
                     self.snapshot.dualMode = selectedMode
                     self.snapshot.dualEnabled = true
                     self.snapshot.selectedID = self.dual.inputs.first?.device.uniqueID
@@ -1484,9 +1493,12 @@ final class CaptureSessionManager {
             if process.thermalState != .nominal || devices.contains(where: { $0.systemPressureState.level != .nominal }) {
                 self.normalPreviewAfter = now + 20
             }
+            let conserve = now < self.normalPreviewAfter || process.isLowPowerModeEnabled
             if self.snapshot.dualEnabled && !self.dual.busy && !self.burstRunning {
-                self.dual.updatePreviewRate(conservePower: now < self.normalPreviewAfter || process.isLowPowerModeEnabled)
+                self.dual.updatePreviewRate(conservePower: conserve)
             }
+            self.analyzer?.setConservingPower(conserve)
+            self.eyeTracker?.setConservingPower(conserve)
             if self.snapshot.cooling && !self.burstRunning && self.processor == nil && self.movieProcessor == nil &&
                 (self.snapshot.analysisMode != "Off" || self.snapshot.eyeFocusEnabled) {
                 self.disableAnalysis()
@@ -1654,6 +1666,10 @@ private final class EyeFocusTracker: NSObject, AVCaptureVideoDataOutputSampleBuf
     private let report: (CGPoint?, Bool) -> Void
     private var lastTime = -Double.infinity
     private var misses = 0
+    private var updateInterval = 0.4
+    func setConservingPower(_ conserve: Bool) {
+        queue.async { [weak self] in self?.updateInterval = conserve ? 0.8 : 0.4 }
+    }
     private var orientation: AVCaptureVideoOrientation = .portrait
     func setOrientation(_ value: AVCaptureVideoOrientation) {
         queue.async { self.orientation = value; self.misses = 0 }
@@ -1661,7 +1677,7 @@ private final class EyeFocusTracker: NSObject, AVCaptureVideoDataOutputSampleBuf
     init(report: @escaping (CGPoint?, Bool) -> Void) { self.report = report }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        guard time.isFinite, time - lastTime >= 0.4 else { return }
+        guard time.isFinite, time < lastTime || time - lastTime >= updateInterval else { return }
         lastTime = time
         let thermal = ProcessInfo.processInfo.thermalState
         guard thermal != .serious && thermal != .critical else { report(nil, true); return }
@@ -1770,7 +1786,7 @@ private final class DualPhotoCamera {
 
     private var baseZooms = [Double]()
 
-    func configure(mode: DualShotMode, lenses: [CameraLens]) throws {
+    func configure(mode: DualShotMode, lenses: [CameraLens], previousZooms: [String: Double]) throws {
         self.mode = mode
         guard inputs.isEmpty else { return }
         guard let pair = Self.pair else { throw Failure.unsupported }
@@ -1806,7 +1822,10 @@ private final class DualPhotoCamera {
             inputs.append(input)
             try device.lockForConfiguration()
             device.activeFormat = format
-            device.videoZoomFactor = device.minAvailableVideoZoomFactor
+            let minimumZoom = Double(device.minAvailableVideoZoomFactor)
+            let desiredZoom = previousZooms[device.uniqueID] ?? minimumZoom
+            let zoom = ZoomLimits.clamp(desiredZoom, minimum: minimumZoom, maximum: Double(device.maxAvailableVideoZoomFactor))
+            device.videoZoomFactor = CGFloat(zoom ?? minimumZoom)
             device.activeVideoMinFrameDuration = CMTime(value: 1, timescale: 30)
             device.activeVideoMaxFrameDuration = CMTime(value: 1, timescale: 30)
             device.unlockForConfiguration()
@@ -1989,7 +2008,8 @@ private final class DualPhotoCamera {
             completion(.failure(failure ?? CameraFailure.noPhoto)); return
         }
         first.companions = successful.dropFirst().map { $0.1 }
-        first.warning = successful.count == 2 ? "Both photos saved" :
+        first.isDualPair = successful.count == 2
+        first.warning = first.isDualPair ? nil :
             "Only \(successful[0].0 == 0 ? "Main" : "Ultra Wide") photo saved. \(failure?.localizedDescription ?? "The other camera did not capture a photo.")"
         completion(.success(first))
     }
@@ -2012,13 +2032,18 @@ private final class ViewfinderAnalyzer: NSObject, AVCaptureVideoDataOutputSample
     // Accessed only on the serial guide queue; reuse scratch storage between frames.
     private var pixels: [UInt8] = []
     private var luma: [Int] = []
+    private var updateInterval = 0.2
+    func setConservingPower(_ conserve: Bool) {
+        queue.async { [weak self] in self?.updateInterval = conserve ? 0.5 : 0.2 }
+    }
     private var lastTime = -Double.infinity
     init(mode: String, report: @escaping (UIImage?, [Double]) -> Void) { self.mode = mode; self.report = report }
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        guard time.isFinite, time - lastTime >= 0.2 else { return }
+        guard time.isFinite, time < lastTime || time - lastTime >= updateInterval else { return }
         lastTime = time
-        guard ProcessInfo.processInfo.thermalState != .serious, ProcessInfo.processInfo.thermalState != .critical,
+        let thermal = ProcessInfo.processInfo.thermalState
+        guard thermal != .serious, thermal != .critical,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { report(nil, []); return }
         autoreleasepool {
             let source = CIImage(cvPixelBuffer: buffer)

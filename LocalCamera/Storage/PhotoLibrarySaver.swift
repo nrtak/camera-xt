@@ -69,6 +69,7 @@ actor CaptureStore {
         var videoByteCount: Int64?
         var thumbnail: Data?
         var warning: String?
+        var isDualPair: Bool? // Absent in older recovery records.
         var saved = false
         var date = Date()
         var isVideo: Bool { videoName != nil }
@@ -76,6 +77,7 @@ actor CaptureStore {
             guard var first = photos.first?.captured else { return nil }
             first.companions = photos.dropFirst().map(\.captured)
             first.warning = warning
+            first.isDualPair = isDualPair ?? false
             return first
         }
     }
@@ -147,7 +149,7 @@ actor CaptureStore {
                 written.append(url)
                 photos[index].data = Data(); photos[index].fileName = name
             }
-            try write(Record(captureID: id, photos: photos, warning: photo.warning), name: "pending.plist")
+            try write(Record(captureID: id, photos: photos, warning: photo.warning, isDualPair: photo.isDualPair), name: "pending.plist")
         } catch {
             for url in written { try? FileManager.default.removeItem(at: url) }
             throw error

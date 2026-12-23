@@ -9,7 +9,7 @@ enum PixdaSupport {
     // Keep the website copy in Release in sync when changing these sections.
     static let sections: [(title: String, body: String)] = [
         ("Your camera", "Pixda by Irvine Dynamics works without an account. Pixda processes photos and videos on your iPhone. It does not send your captures to us, track you across apps or use advertising or analytics services."),
-        ("Permissions", "The camera provides the live view, photos and video. The microphone records video sound. Motion helps guide panoramas. Pixda asks to add captures to Photos. When you browse, the system picker shares only your selected photo with Pixda. It is held temporarily for viewing. If the photo is in iCloud, Apple may download it to your phone."),
+        ("Permissions", "The camera provides the live view, photos and video. The microphone records video sound. Motion guides panorama sweeps and the optional horizon level. Pixda asks to add captures to Photos. When you browse, the system picker shares only your selected photo with Pixda. It is held temporarily for viewing. If the photo is in iCloud, Apple may download it to your phone."),
         ("Faces and depth", "Focus and Best Shot can use face and eye information on your device to adjust focus or suggest a frame. Pixda discards these measurements after processing. It does not identify people, store face templates or send these measurements to us. When you enable Depth, depth information may be embedded in a photo and travel with copies you share."),
         ("Your photos and videos", "Saved media stays in Photos until you remove it there. Your iCloud Photos settings may sync it to other devices. Pixda separately keeps the latest saved capture on your iPhone for review, including photo files and capture details or a video thumbnail. Deleting a photo in Photos does not delete this copy. A new successful capture normally replaces it. To remove it, open Pixda Settings, then Storage, then Clear recent capture."),
         ("Unfinished saves", "Pixda can keep unsaved media and panorama frames locally so you can retry after an interruption. Save or discard the pending capture to clear recovery data. Clearing the recent capture does not discard pending work. Deleting Pixda removes its local data, including unsaved work. We cannot recover that data remotely."),
@@ -97,6 +97,10 @@ struct PixdaSupportView: View {
                 Divider()
                 heading("Two views with one tap")
                 Text("In rear Photo mode, tap Single to switch to Dual. One press saves a Main and an Ultra Wide view. Fast takes them close together. Detail takes them in sequence. Dual appears only on iPhones that can use both cameras together.")
+                Text("In Floating layout, drag the small view to move it or drop it near a corner to snap into place. Pinch or drag the resize handle to change its size. Double-tap the preview or use the swap arrows to switch views. Remember controls keeps your layout for next time.")
+                heading("Framing and video")
+                Text("In Settings, turn on Horizon level to show a guide that turns green when level. It hides when you aim straight up or down. Dim idle controls softens the buttons after five seconds. Tap to bring them back to full brightness.")
+                Text("In Video, the time beside the shutter estimates how much footage fits at the selected quality, allowing space for other files. Actual recording time varies with the scene and available storage.")
                 heading("Saving to Photos")
                 Text("If a save fails, allow Pixda to add to Photos in iPhone Settings, check free storage and tap Retry save. If you’re unsure whether it saved, check Photos before retrying. Keep Pixda installed until you’ve saved your work.")
                 Divider()

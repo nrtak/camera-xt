@@ -19,7 +19,8 @@ def check(info, manifest):
         raise ValueError("Review tracking and data disclosures before release")
     reasons = {row["NSPrivacyAccessedAPIType"]: row["NSPrivacyAccessedAPITypeReasons"]
                for row in manifest["NSPrivacyAccessedAPITypes"]}
-    for suffix, code in (("SystemBootTime", "35F9.1"), ("UserDefaults", "CA92.1"), ("DiskSpace", "E174.1")):
+    for suffix, code in (("SystemBootTime", "35F9.1"), ("UserDefaults", "CA92.1"), ("DiskSpace", "E174.1"),
+                         ("DiskSpace", "85F4.1")):
         if code not in reasons.get("NSPrivacyAccessedAPICategory" + suffix, []):
             raise ValueError(f"Missing privacy reason {suffix} {code}")
 
