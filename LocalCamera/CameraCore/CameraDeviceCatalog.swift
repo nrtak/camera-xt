@@ -58,6 +58,13 @@ struct ZoomShortcut: Identifiable {
 }
 
 enum ZoomShortcuts {
+    // Front-camera presets are digital stops on one device, never rear lens switches.
+    static func front(_ lens: CameraLens, range: CameraZoom) -> [ZoomShortcut] {
+        guard lens.isFront, range.deviceID == lens.id else { return [] }
+        return [1.0, 2.0].filter { $0 >= range.minimum && $0 <= range.maximum }
+            .map { ZoomShortcut(lens: lens, multiplier: $0) }
+    }
+
     static func make(_ lenses: [CameraLens]) -> [ZoomShortcut] {
         var choices: [ZoomShortcut] = []
         for lens in lenses where !lens.isFront && lens.name != "Depth" {

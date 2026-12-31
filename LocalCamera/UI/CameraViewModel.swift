@@ -539,11 +539,21 @@ final class CameraViewModel: ObservableObject {
     }
 
     private var requestedPanorama: Bool?
+    private var resumeDualAfterVideo = false
+    private enum VideoFlip {
+        case leavingVideo(CameraLens)
+        case changingLens
+    }
+    private var videoFlip: VideoFlip?
+
     func chooseCaptureMode(_ index: Int) {
         guard canConfigure, (0...2).contains(index) else { return }
         if index == 2 {
             requestedPanorama = nil
-            if mode != .video { selectMode(.video) }
+            if mode != .video {
+                resumeDualAfterVideo = camera.dualEnabled
+                selectMode(.video)
+            }
             return
         }
         if mode == .photo {
@@ -559,7 +569,8 @@ final class CameraViewModel: ObservableObject {
         guard !busy, !configuring, !hasPendingCapture, !camera.recording else { return }
         if camera.dualEnabled {
             modeAfterDual = selected
-            engine.setDualEnabled(false, resumeSingleCamera: selected != .video, revision: beginConfiguration())
+            engine.setDualEnabled(false, resumeSingleCamera: selected != .video,
+                                  singleLensID: arrangementLens(.single)?.id, revision: beginConfiguration())
             return
         }
         preparingMode = selected
@@ -656,7 +667,11 @@ final class CameraViewModel: ObservableObject {
     private var pendingTool: QuickCaptureTool?
     private var expectingCaptureProgress = false
     private var modeAfterDual: CaptureMode?
-    @Published private(set) var panoramaSelected = false
+    @Published private(set) var panoramaSelected = false {
+        didSet {
+            if panoramaSelected != oldValue { engine.setPanoramaZoom(panoramaSelected) }
+        }
+    }
     @Published private(set) var captureStyle = "Auto" {
         didSet { if captureStyle != oldValue { modeAdvice = nil } }
     }
@@ -1053,6 +1068,23 @@ final class CameraViewModel: ObservableObject {
             videoWidth = quality.width
             videoFPS = quality.fps
         }
+        // Keep the camera locked and the UI in Video during intermediate photo
+        // configurations. Each step gets its own revision to reject stale updates.
+        if let step = videoFlip {
+            videoFlip = nil
+            if active && !busy && !hasPendingCapture && snapshot.running &&
+                !snapshot.videoMode && !snapshot.previewUnavailable {
+                if case .leavingVideo(let target) = step, snapshot.message == nil {
+                    videoFlip = .changingLens
+                    engine.select(target.id, revision: beginConfiguration(switchingLens: true))
+                } else {
+                    // Reconnect Video on the previous lens if switching failed.
+                    engine.setVideoMode(true, width: videoWidth, fps: videoFPS,
+                                        revision: beginConfiguration(switchingLens: true))
+                }
+                return
+            }
+        }
         switchingLens = false
         configuring = false
         mode = snapshot.videoMode ? .video : .photo
@@ -1060,7 +1092,16 @@ final class CameraViewModel: ObservableObject {
             preparingMode = nil
             if let panorama = requestedPanorama {
                 requestedPanorama = nil
-                if mode == .photo && panorama { enablePanorama() }
+                if mode == .photo {
+                    let resumeDual = resumeDualAfterVideo
+                    resumeDualAfterVideo = false
+                    if panorama { enablePanorama() }
+                    if resumeDual && active && canConfigure && cameraArrangement == .single && !snapshot.cooling &&
+                        snapshot.message == nil && snapshot.running && snapshot.dualAvailable {
+                        setDualEnabled(true)
+                        if configuring { return }
+                    }
+                }
             }
             if let failure = snapshot.message { message = failure }
         }
@@ -1075,6 +1116,7 @@ final class CameraViewModel: ObservableObject {
         }
         if let failure = snapshot.message, modeAfterDual != nil {
             modeAfterDual = nil
+            resumeDualAfterVideo = false
             message = failure
         }
         if let selected = modeAfterDual, !snapshot.dualEnabled {
@@ -1174,7 +1216,7 @@ final class CameraViewModel: ObservableObject {
         } else { select(choice.lens, zoom: choice.multiplier) }
     }
 
-    func select(_ lens: CameraLens, zoom: Double = 1) {
+    func select(_ lens: CameraLens, zoom: Double? = nil) {
         guard canSwitch else { return }
         if !lens.isFront {
             lastRearLensID = lens.id
@@ -1199,17 +1241,31 @@ final class CameraViewModel: ObservableObject {
 
     var flipDestination: CameraArrangement {
         if cameraArrangement != .selfie { return .selfie }
+        if mode == .video { return .single }
         return supportsArrangement(rearArrangementBeforeSelfie) ? rearArrangementBeforeSelfie : .single
     }
 
+    private func arrangementLens(_ choice: CameraArrangement) -> CameraLens? {
+        let candidates = camera.lenses.filter { $0.isFront == (choice == .selfie) }
+        return candidates.first(where: { $0.id == lastRearLensID })
+            ?? candidates.first(where: { $0.name == "Wide" }) ?? candidates.first
+    }
+
     func chooseArrangement(_ choice: CameraArrangement) {
-        guard mode == .photo, canConfigure, camera.running, supportsArrangement(choice), choice != cameraArrangement else { return }
+        guard canConfigure, camera.running, supportsArrangement(choice), choice != cameraArrangement else { return }
+        if mode == .video {
+            guard active, !camera.previewUnavailable, choice != .dual,
+                  let target = arrangementLens(choice) else { return }
+            if let selectedLens, !selectedLens.isFront { lastRearLensID = selectedLens.id }
+            videoFlip = .leavingVideo(target)
+            preparingMode = .video
+            engine.setVideoMode(false, revision: beginConfiguration(switchingLens: true))
+            return
+        }
         if choice == .selfie { rearArrangementBeforeSelfie = cameraArrangement }
         if !camera.dualEnabled, let selectedLens, !selectedLens.isFront { lastRearLensID = selectedLens.id }
         if choice == .dual { setDualEnabled(true); return }
-        let candidates = camera.lenses.filter { $0.isFront == (choice == .selfie) }
-        guard let target = candidates.first(where: { $0.id == lastRearLensID })
-                ?? candidates.first(where: { $0.name == "Wide" }) ?? candidates.first else { return }
+        guard let target = arrangementLens(choice) else { return }
         if camera.dualEnabled {
             engine.setDualEnabled(false, singleLensID: target.id, revision: beginConfiguration(switchingLens: true))
         } else {

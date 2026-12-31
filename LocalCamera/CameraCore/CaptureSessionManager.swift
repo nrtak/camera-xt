@@ -197,11 +197,28 @@ struct CameraZoom: Codable, Equatable {
     var maximum: Double = 1
 }
 
+// Session-local, physical zoom factors. The same sensor can have a different
+// display multiplier or available range when used in a different configuration.
+struct CameraZoomMemory {
+    enum Mode: Hashable { case photo, dual, video, pano, dualPano }
+    private var factors: [Mode: [String: Double]] = [:]
+
+    mutating func remember(_ factor: Double, deviceID: String, mode: Mode) {
+        guard !deviceID.isEmpty, factor.isFinite, factor > 0 else { return }
+        factors[mode, default: [:]][deviceID] = factor
+    }
+
+    func values(for mode: Mode) -> [String: Double] { factors[mode] ?? [:] }
+    func factor(for id: String, mode: Mode) -> Double { factors[mode]?[id] ?? 1 }
+}
+
 struct VideoQuality: Equatable, Hashable, Identifiable {
     let width: Int32
     let fps: Int32
     var id: String { "\(width)-\(fps)" }
-    var label: String { "\(width == 3840 ? "4K" : width == 1920 ? "1080p" : "720p") · \(fps) fps" }
+    private var resolutionLabel: String { width == 3840 ? "4K" : width == 1920 ? "1080p" : "720p" }
+    var compactLabel: String { "\(resolutionLabel) \(fps)" }
+    var label: String { "\(resolutionLabel) · \(fps) fps" }
     static func resolve(width: Int32, fps: Int32, from options: [VideoQuality]) -> VideoQuality? {
         selectWidth(width, keepingFPS: fps, from: options) ?? ranked(options).first
     }
@@ -294,6 +311,53 @@ final class CaptureSessionManager {
     private var observers: [NSObjectProtocol] = []
     private var wantsRunning = false
     private var snapshot = CameraSnapshot()
+    private var zoomMemory = CameraZoomMemory()
+    private var panoramaZoom = false
+
+    private var zoomMode: CameraZoomMemory.Mode {
+        if snapshot.videoMode { return .video }
+        if snapshot.dualEnabled { return panoramaZoom ? .dualPano : .dual }
+        return panoramaZoom ? .pano : .photo
+    }
+
+    private var zoomDevices: [AVCaptureDevice] {
+        snapshot.dualEnabled ? dual.inputs.map(\.device) : [input?.device].compactMap { $0 }
+    }
+
+    private func rememberZooms() {
+        let mode = zoomMode
+        for device in zoomDevices {
+            // A quick mode change may interrupt a preset ramp halfway through.
+            let id = device.uniqueID
+            let pending = zoomRequests[id] == nil ? nil : zoomDestinations[id]
+            zoomMemory.remember(pending ?? Double(device.videoZoomFactor), deviceID: id, mode: mode)
+        }
+        zoomRequests.removeAll()
+        zoomDestinations.removeAll()
+    }
+
+    private func restoreZooms() {
+        for device in zoomDevices {
+            do {
+                try applyZoom(zoomMemory.factor(for: device.uniqueID, mode: zoomMode), to: device)
+            } catch {
+                // Zoom is optional. A lock failure must not tear down a working session.
+                onWarning?(error.localizedDescription)
+            }
+        }
+    }
+
+    func setPanoramaZoom(_ active: Bool) {
+        queue.async {
+            guard self.panoramaZoom != active else { return }
+            self.rememberZooms()
+            self.panoramaZoom = active
+            guard !self.snapshot.videoMode, !self.zoomDevices.isEmpty else { return }
+            self.restoreZooms()
+            self.publish()
+        }
+    }
+
     private lazy var dual = DualPhotoCamera(queue: queue)
     private weak var preview: AVCaptureVideoPreviewLayer?
     private weak var secondaryPreview: AVCaptureVideoPreviewLayer?
@@ -335,6 +399,7 @@ final class CaptureSessionManager {
     private var eyeGeneration = UUID()
     private var focusRequests: [String: UUID] = [:]
     private var zoomRequests: [String: UUID] = [:]
+    private var zoomDestinations: [String: Double] = [:]
     private var lastEyePoint: CGPoint?
     private var eyeStatus = "Eye AF · searching"
 
@@ -572,11 +637,13 @@ final class CaptureSessionManager {
         try applyControls(to: device)
     }
 
-    func select(_ id: String, zoom: Double = 1, revision: Int) {
+    func select(_ id: String, zoom requestedZoom: Double? = nil, revision: Int) {
         queue.async {
             self.snapshot.configurationRevision = revision
             guard !self.burstRunning, self.processor == nil, self.movieProcessor == nil, !self.snapshot.videoMode, !self.dual.busy, !self.snapshot.dualEnabled, let oldInput = self.input,
                   let device = self.devices.first(where: { $0.uniqueID == id }) else { self.publish(); return }
+            self.rememberZooms()
+            let zoom = requestedZoom ?? self.zoomMemory.factor(for: id, mode: self.zoomMode)
             if oldInput.device.uniqueID == device.uniqueID {
                 do {
                     try self.applyZoom(zoom, to: device, animated: !UIAccessibility.isReduceMotionEnabled)
@@ -586,7 +653,6 @@ final class CaptureSessionManager {
                 return
             }
             self.focusRequests.removeAll()
-            self.zoomRequests.removeAll()
             self.disableAnalysis()
             self.disableEyeFocus()
             do {
@@ -631,11 +697,13 @@ final class CaptureSessionManager {
         defer { device.unlockForConfiguration() }
         guard let value = ZoomLimits.clamp(factor, minimum: Double(device.minAvailableVideoZoomFactor), maximum: Double(device.maxAvailableVideoZoomFactor)) else { return }
         device.cancelVideoZoomRamp()
+        zoomDestinations[device.uniqueID] = nil
         let current = Double(device.videoZoomFactor)
         guard abs(current - value) > 0.0001 else { return }
         if animated {
             // AVFoundation expresses the ramp rate in powers of two per second.
             let rate = Float(max(0.1, abs(log2(value / current)) / 0.25))
+            zoomDestinations[device.uniqueID] = value
             device.ramp(toVideoZoomFactor: CGFloat(value), withRate: rate)
         } else {
             device.videoZoomFactor = CGFloat(value)
@@ -648,6 +716,7 @@ final class CaptureSessionManager {
         guard zoomRequests[id] == request else { return }
         guard device.isRampingVideoZoom, attempts < 40 else {
             zoomRequests[id] = nil
+            zoomDestinations[id] = nil
             publish()
             return
         }
@@ -762,7 +831,6 @@ final class CaptureSessionManager {
 
     private func publish(message: String? = nil) {
         updateMeter()
-        let zoomDevices = snapshot.dualEnabled ? dual.inputs.map(\.device) : [input?.device].compactMap { $0 }
         snapshot.zooms = zoomDevices.map { device in
             let base = snapshot.lenses.first(where: { $0.id == device.uniqueID })?.zoomFactor ?? 1
             return CameraZoom(deviceID: device.uniqueID, value: Double(device.videoZoomFactor) * base,
@@ -1035,15 +1103,8 @@ final class CaptureSessionManager {
             defer { CameraDiagnostics.shared.record(.transitionFinished, value: Int((ProcessInfo.processInfo.systemUptime - transitionStarted) * 1000), configuration: self.diagnosticConfiguration) }
             self.disableAnalysis()
             self.disableEyeFocus()
-            // Changing shot style rebuilds both inputs. Preserve physical factors
-            // by device so Ultra Wide does not get its display multiplier twice.
-            var previousZooms: [String: Double] = [:]
-            if enabled && self.snapshot.dualEnabled {
-                for input in self.dual.inputs {
-                    previousZooms[input.device.uniqueID] = Double(input.device.videoZoomFactor)
-                }
-            }
-            self.zoomRequests.removeAll()
+            self.rememberZooms()
+            let previousZooms = self.zoomMemory.values(for: self.panoramaZoom ? .dualPano : .dual)
             self.activeSession.stopRunning()
             self.disconnectPreviews()
             let previousSingleInput = self.input
@@ -1067,6 +1128,7 @@ final class CaptureSessionManager {
                     }
                     self.snapshot.selectedID = self.input?.device.uniqueID
                     try self.restoreSingleCamera()
+                    self.restoreZooms()
                 }
                 self.connectPreview()
                 if enabled && self.dual.session.hardwareCost > 1 { throw DualPhotoCamera.Failure.overloaded }
@@ -1093,6 +1155,7 @@ final class CaptureSessionManager {
                 self.snapshot.selectedID = self.input?.device.uniqueID
                 do {
                     try self.restoreSingleCamera()
+                    self.restoreZooms()
                     if let device = self.input?.device { try self.applyControls(to: device) }
                     self.connectPreview()
                     if self.wantsRunning { self.session.startRunning() }
@@ -1272,7 +1335,7 @@ final class CaptureSessionManager {
                 return
             }
             self.focusRequests.removeAll()
-            self.zoomRequests.removeAll()
+            self.rememberZooms()
             self.disableAnalysis()
             self.disableEyeFocus()
             self.session.stopRunning()
@@ -1328,6 +1391,7 @@ final class CaptureSessionManager {
                 }
             }
             self.session.commitConfiguration()
+            self.restoreZooms()
             do { try self.applyControls(to: device) } catch { failure = error }
             self.connectPreview()
             if self.wantsRunning { self.session.startRunning() }

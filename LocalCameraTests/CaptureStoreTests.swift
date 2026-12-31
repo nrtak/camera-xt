@@ -922,24 +922,60 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertTrue(ToolbarItemChoice.restored(from: "").isEmpty)
     }
 
-    func testQuickControlsUseTheCurrentModeAndToolbar() {
-        let toolbar = ToolbarItemChoice.restored(from: ToolbarItemChoice.initial)
+    func testQuickControlsReflectModeAndCameraSupport() {
         XCTAssertEqual(ToolbarItemChoice.restored(from: "Flash,Format,Timer,Shot style"), [.flash, .format, .timer, .style])
         let photo = CameraQuickItem.items(video: false, panorama: false, dual: false, depth: true,
-            whiteBalance: true, flash: true, toolbar: toolbar)
-        XCTAssertEqual(photo, [.night, .action, .bestShot, .grid, .focus, .exposure, .color, .depth, .longExposure])
-        let unpinned = CameraQuickItem.items(video: false, panorama: false, dual: false, depth: false,
-            whiteBalance: false, flash: true, toolbar: [])
-        XCTAssertEqual(unpinned, [.night, .action, .bestShot, .grid, .focus, .exposure, .longExposure, .flash, .timer, .framing])
+                                          whiteBalance: true, flash: true, canPair: true)
+        XCTAssertEqual(photo, [.framing, .timer, .flash, .layout, .exposure, .grid, .level, .style, .color, .focus, .depth, .longExposure])
+        let fixed = CameraQuickItem.items(video: false, panorama: false, dual: false, depth: false,
+                                          whiteBalance: false, flash: false, canPair: false)
+        XCTAssertEqual(fixed, [.framing, .timer, .exposure, .grid, .level, .style, .focus, .longExposure])
         let dual = CameraQuickItem.items(video: false, panorama: false, dual: true, depth: true,
-            whiteBalance: true, flash: true, toolbar: toolbar)
-        XCTAssertEqual(dual, [.night, .style, .layout, .grid, .focus, .exposure])
+                                         whiteBalance: true, flash: true, canPair: true)
+        XCTAssertEqual(dual, [.framing, .timer, .layout, .exposure, .grid, .level, .style, .focus])
         let pano = CameraQuickItem.items(video: false, panorama: true, dual: true, depth: true,
-            whiteBalance: true, flash: true, toolbar: [])
-        XCTAssertEqual(pano, [.panorama, .timer, .grid, .exposure, .focus, .layout])
+                                         whiteBalance: true, flash: true, canPair: true)
+        XCTAssertEqual(pano, [.panorama, .timer, .layout, .exposure, .grid, .focus])
         let video = CameraQuickItem.items(video: true, panorama: false, dual: false, depth: true,
-            whiteBalance: true, flash: true, toolbar: [])
-        XCTAssertEqual(video, [.video, .exposure, .color, .grid, .focus])
+                                          whiteBalance: true, flash: true, canPair: true)
+        XCTAssertEqual(video, [.video, .exposure, .grid, .level, .color, .focus])
+    }
+
+    func testQuickControlGridHasNoDuplicatesOrUnsupportedPairedTools() {
+        for flags in 0..<128 {
+            let video = flags & 1 != 0
+            let pano = flags & 2 != 0
+            let dual = flags & 4 != 0
+            let items = CameraQuickItem.items(video: video, panorama: pano, dual: dual,
+                depth: flags & 8 != 0, whiteBalance: flags & 16 != 0,
+                flash: flags & 32 != 0, canPair: flags & 64 != 0)
+            XCTAssertEqual(Set(items).count, items.count)
+            XCTAssertEqual(items.contains(.timer), !video)
+            XCTAssertEqual(items.contains(.layout), !video && (dual || flags & 64 != 0))
+            XCTAssertEqual(items.contains(.framing), !video && !pano)
+            XCTAssertTrue(items.contains(.grid) && items.contains(.exposure) && items.contains(.focus))
+            if dual {
+                XCTAssertFalse(items.contains(.color) || items.contains(.depth) || items.contains(.flash))
+            }
+        }
+    }
+
+    func testZoomMemoryKeepsPhysicalFactorsSeparateByModeAndLens() {
+        var memory = CameraZoomMemory()
+        memory.remember(2, deviceID: "main", mode: .photo)
+        memory.remember(3, deviceID: "main", mode: .dual)
+        memory.remember(1.5, deviceID: "wide", mode: .dual)
+        memory.remember(4, deviceID: "main", mode: .video)
+        memory.remember(1.25, deviceID: "main", mode: .pano)
+        memory.remember(.infinity, deviceID: "main", mode: .photo)
+        memory.remember(.nan, deviceID: "main", mode: .photo)
+        memory.remember(0, deviceID: "main", mode: .photo)
+        XCTAssertEqual(memory.factor(for: "main", mode: .photo), 2)
+        XCTAssertEqual(memory.factor(for: "front", mode: .photo), 1)
+        XCTAssertEqual(memory.values(for: .dual), ["main": 3, "wide": 1.5])
+        XCTAssertTrue(memory.values(for: .dualPano).isEmpty)
+        XCTAssertEqual(memory.factor(for: "main", mode: .video), 4)
+        XCTAssertEqual(memory.factor(for: "main", mode: .pano), 1.25)
     }
 
     func testQuickControlsRequireADeliberateUpwardSwipe() {
@@ -1938,6 +1974,22 @@ final class CaptureStoreTests: XCTestCase {
         XCTAssertNil(ZoomLimits.clamp(2, minimum: 4, maximum: 1))
         XCTAssertNil(ZoomLimits.clamp(2, minimum: 0, maximum: 4))
     }
+    func testSelfieZoomUsesTheCurrentCameraRange() {
+        let front = CameraLens(id: "front", name: "Front", isFront: true)
+        var zoom = CameraZoom(deviceID: "front", value: 1, minimum: 1, maximum: 2)
+        XCTAssertEqual(ZoomShortcuts.front(front, range: zoom).map(\.value), [1, 2])
+        zoom.maximum = 1.8
+        XCTAssertEqual(ZoomShortcuts.front(front, range: zoom).map(\.value), [1])
+        zoom.deviceID = "rear"
+        XCTAssertTrue(ZoomShortcuts.front(front, range: zoom).isEmpty)
+    }
+
+    func testVideoQualityShortcutKeepsFrameRate() {
+        let quality = VideoQuality(width: 3840, fps: 120)
+        XCTAssertEqual(quality.compactLabel, "4K 120")
+        XCTAssertEqual(quality.label, "4K · 120 fps")
+    }
+
     func testZoomShortcutsMatchCapabilitySets() {
         let ultra = CameraLens(id: "u", name: "Ultra Wide", isFront: false, zoomFactor: 0.5, maximumZoom: 16)
         let miniMain = CameraLens(id: "m", name: "Wide", isFront: false, zoomFactor: 1, maximumZoom: 16)
